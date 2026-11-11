@@ -1,0 +1,71 @@
+name: rudraai
+
+services:
+  postgres:
+    image: postgres:17
+    container_name: rudraai-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-rudra}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is missing from .env}
+      POSTGRES_DB: ${POSTGRES_DB:-rudraai}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    # Uncomment to run the API with `dotnet run` on the host against this database.
+    # ports:
+    #   - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      - rudra
+
+  backend:
+    build:
+      context: ./src/RudraAI.Api
+    container_name: rudraai-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ConnectionStrings__Default: "Host=postgres;Port=5432;Database=${POSTGRES_DB:-rudraai};Username=${POSTGRES_USER:-rudra};Password=${POSTGRES_PASSWORD}"
+      Inference__ServerBinary: llama-server
+      Inference__ModelsDirectory: /models
+      Inference__Port: 8081
+      Inference__AutoLoad: "true"
+    volumes:
+      - ./models:/models
+      - ./logs:/app/logs
+    ports:
+      # Loopback only: the backend is reached through the frontend proxy, or directly for API clients.
+      - "127.0.0.1:5080:8080"
+    networks:
+      - rudra
+
+  frontend:
+    build:
+      context: ./src/web
+      args:
+        BACKEND_INTERNAL_URL: http://backend:8080
+    container_name: rudraai-web
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_started
+    environment:
+      BACKEND_INTERNAL_URL: http://backend:8080
+    ports:
+      - "3000:3000"
+    networks:
+      - rudra
+
+volumes:
+  postgres-data:
+
+networks:
+  rudra:
+    driver: bridge
