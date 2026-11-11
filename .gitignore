@@ -1,0 +1,27 @@
+# --- Secrets ---
+.env
+*.local.env
+
+# --- Models (never commit weights) ---
+models/**
+!models/.gitkeep
+
+# --- Runtime data ---
+data/
+backups/
+logs/
+
+# --- .NET ---
+bin/
+obj/
+*.user
+
+# --- Node / Next.js ---
+node_modules/
+.next/
+out/
+*.tsbuildinfo
+next-env.d.ts
+
+# --- Docker ---
+*.log
