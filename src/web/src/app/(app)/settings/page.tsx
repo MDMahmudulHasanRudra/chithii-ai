@@ -137,7 +137,77 @@ export default function SettingsPage() {
           </button>
         </div>
       </form>
+
+      <PasswordCard />
     </div>
+  );
+}
+
+function PasswordCard() {
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(event: React.FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setError(null);
+    setMessage(null);
+
+    try {
+      const result = await api<{ message: string }>("/api/auth/password", {
+        method: "POST",
+        json: { currentPassword: current, newPassword: next },
+      });
+      setMessage(result.message);
+      setCurrent("");
+      setNext("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to change password");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Card title="Account" subtitle="The console still uses the seeded admin credentials until you change them">
+      <form onSubmit={submit} className="space-y-3">
+        <div className="grid gap-3 sm:grid-cols-2">
+          <label className="block">
+            <span className="mb-1.5 block text-xs font-medium text-zinc-400">Current password</span>
+            <input
+              className={input}
+              type="password"
+              value={current}
+              onChange={(e) => setCurrent(e.target.value)}
+              autoComplete="current-password"
+              required
+            />
+          </label>
+          <label className="block">
+            <span className="mb-1.5 block text-xs font-medium text-zinc-400">New password</span>
+            <input
+              className={input}
+              type="password"
+              value={next}
+              onChange={(e) => setNext(e.target.value)}
+              autoComplete="new-password"
+              minLength={4}
+              required
+            />
+          </label>
+        </div>
+
+        <ErrorNote message={error} />
+        {message && <p className="text-xs text-emerald-300">{message}</p>}
+
+        <button type="submit" className={btn.ghost} disabled={busy}>
+          {busy ? <Spinner /> : null} Update password
+        </button>
+      </form>
+    </Card>
   );
 }
 
