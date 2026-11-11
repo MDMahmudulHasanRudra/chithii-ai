@@ -5,6 +5,16 @@ const backend = process.env.BACKEND_INTERNAL_URL ?? "http://localhost:5080";
 
 const nextConfig: NextConfig = {
   output: "standalone",
+  // Tailwind v4 is a Turbopack loader, not a PostCSS plugin. Without this rule
+  // `@theme` and every utility class are passed through untouched.
+  turbopack: {
+    rules: {
+      "*.css": {
+        loaders: ["@tailwindcss/turbopack"],
+        as: "*.css",
+      },
+    },
+  },
   async rewrites() {
     return [
       { source: "/api/:path*", destination: `${backend}/api/:path*` },

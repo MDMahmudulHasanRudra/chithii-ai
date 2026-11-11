@@ -3,7 +3,21 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, formatDate, relativeTime } from "@/lib/api";
 import type { ApiKey } from "@/lib/types";
-import { Badge, Card, Empty, ErrorNote, Spinner, btn, input } from "@/components/ui";
+import {
+  Badge,
+  Card,
+  CodeBlock,
+  Empty,
+  ErrorNote,
+  Field,
+  Icon,
+  PageHeader,
+  Spinner,
+  btn,
+  input,
+  td,
+  th,
+} from "@/components/ui";
 
 export default function ApiKeysPage() {
   const [keys, setKeys] = useState<ApiKey[]>([]);
@@ -56,21 +70,25 @@ export default function ApiKeysPage() {
   }
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-lg font-semibold tracking-tight text-zinc-100">API Keys</h1>
-        <p className="mt-0.5 text-sm text-zinc-500">
-          Keys authenticate the OpenAI-compatible <code className="font-mono text-xs text-zinc-400">/v1</code> endpoints.
-        </p>
-      </div>
+    <div className="space-y-5">
+      <PageHeader
+        eyebrow="access"
+        title="API keys"
+        description="Bearer credentials for the OpenAI-compatible /v1 surface. The plaintext key is shown once and stored only as a SHA-256 hash."
+      />
 
       <ErrorNote message={error} />
 
       {plaintext && (
-        <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/[0.07] p-5">
-          <p className="text-xs font-medium text-emerald-300">Copy this key now — it is shown only once.</p>
-          <div className="mt-2 flex flex-wrap items-center gap-2">
-            <code className="min-w-0 flex-1 break-all rounded-lg border border-white/10 bg-black/50 px-3 py-2 font-mono text-xs text-emerald-200">
+        <div className="rounded-card border border-accent/35 bg-accent/[0.07] p-4">
+          <div className="flex items-center gap-2">
+            <Icon name="check" className="h-4 w-4 text-accent" />
+            <p className="text-[12.5px] font-medium text-accent">
+              Copy this key now — it will not be shown again.
+            </p>
+          </div>
+          <div className="mt-2.5 flex flex-wrap items-center gap-2">
+            <code className="min-w-0 flex-1 break-all rounded-md border border-line bg-shell px-3 py-2 font-mono text-[11.5px] text-accent/90">
               {plaintext}
             </code>
             <button
@@ -81,99 +99,113 @@ export default function ApiKeysPage() {
                 setTimeout(() => setCopied(false), 1500);
               }}
             >
+              <Icon name={copied ? "check" : "copy"} className="h-3.5 w-3.5" />
               {copied ? "Copied" : "Copy"}
             </button>
-            <button className={btn.ghost} onClick={() => setPlaintext(null)}>
+            <button className={btn.subtle} onClick={() => setPlaintext(null)}>
               Done
             </button>
           </div>
         </div>
       )}
 
-      <Card title="Create key" subtitle="Rate limit is optional (requests per minute)">
+      <Card title="Create key" subtitle="Rate limit is optional — requests per minute per key">
         <form onSubmit={create} className="flex flex-wrap items-end gap-3">
-          <label className="min-w-[12rem] flex-1">
-            <span className="mb-1.5 block text-xs text-zinc-400">Name</span>
-            <input
-              className={input}
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="Production bot"
-              required
-            />
-          </label>
-          <label className="w-32">
-            <span className="mb-1.5 block text-xs text-zinc-400">Rate limit</span>
-            <input
-              className={input}
-              value={limit}
-              onChange={(e) => setLimit(e.target.value.replace(/\D/g, ""))}
-              placeholder="none"
-              inputMode="numeric"
-            />
-          </label>
+          <div className="min-w-[13rem] flex-1">
+            <Field label="Name">
+              <input
+                className={input}
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="Production bot"
+                required
+              />
+            </Field>
+          </div>
+          <div className="w-32">
+            <Field label="Rate limit">
+              <input
+                className={input}
+                value={limit}
+                onChange={(e) => setLimit(e.target.value.replace(/\D/g, ""))}
+                placeholder="none"
+                inputMode="numeric"
+              />
+            </Field>
+          </div>
           <button type="submit" className={btn.primary} disabled={busy}>
-            {busy ? <Spinner /> : null} Create key
+            {busy ? <Spinner /> : <Icon name="plus" className="h-3.5 w-3.5" />} Create key
           </button>
         </form>
       </Card>
 
-      <Card title="Keys" subtitle={`${keys.length} total`} bodyClassName="p-0">
+      <Card
+        title="Issued keys"
+        subtitle={`${keys.filter((key) => key.isActive).length} active · ${keys.length} total`}
+        bodyClassName="p-0"
+      >
         {keys.length === 0 ? (
-          <div className="p-5">
-            <Empty title="No API keys yet" hint="Create one to call /v1/chat/completions from your own code." />
+          <div className="p-4">
+            <Empty
+              title="No API keys yet"
+              hint="Create one to call /v1/chat/completions from your own code."
+            />
           </div>
         ) : (
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-white/[0.06] text-left text-[11px] uppercase tracking-wider text-zinc-500">
-                <th className="px-5 py-2.5 font-medium">Name</th>
-                <th className="px-3 py-2.5 font-medium">Prefix</th>
-                <th className="px-3 py-2.5 font-medium">Limit</th>
-                <th className="px-3 py-2.5 font-medium">Last used</th>
-                <th className="px-3 py-2.5 font-medium">Created</th>
-                <th className="px-5 py-2.5 text-right font-medium">Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              {keys.map((key) => (
-                <tr key={key.id} className="border-b border-white/[0.03] last:border-0">
-                  <td className="px-5 py-3">
-                    <span className="text-zinc-200">{key.name}</span>
-                    {!key.isActive && (
-                      <span className="ml-2">
-                        <Badge tone="bad">revoked</Badge>
-                      </span>
-                    )}
-                  </td>
-                  <td className="px-3 py-3 font-mono text-xs text-zinc-400">{key.keyPrefix}…</td>
-                  <td className="px-3 py-3 text-zinc-400">
-                    {key.rateLimitPerMinute ? `${key.rateLimitPerMinute}/min` : "—"}
-                  </td>
-                  <td className="px-3 py-3 text-zinc-500">{relativeTime(key.lastUsedAt)}</td>
-                  <td className="px-3 py-3 text-zinc-500">{formatDate(key.createdAt)}</td>
-                  <td className="px-5 py-3 text-right">
-                    {key.isActive && (
-                      <button className={btn.danger} onClick={() => revoke(key.id)}>
-                        Revoke
-                      </button>
-                    )}
-                  </td>
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[46rem]">
+              <thead>
+                <tr>
+                  <th className={th}>Name</th>
+                  <th className={th}>Prefix</th>
+                  <th className={th}>Limit</th>
+                  <th className={th}>Last used</th>
+                  <th className={th}>Created</th>
+                  <th className={`${th} text-right`}>Action</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {keys.map((key) => (
+                  <tr key={key.id} className="transition-colors hover:bg-raised/30">
+                    <td className={td}>
+                      <span className="flex items-center gap-2">
+                        <span className="text-fg">{key.name}</span>
+                        {!key.isActive && <Badge tone="bad">revoked</Badge>}
+                      </span>
+                    </td>
+                    <td className={`${td} font-mono text-[11.5px] text-muted`}>{key.keyPrefix}…</td>
+                    <td className={`${td} font-mono text-[11.5px] text-muted`}>
+                      {key.rateLimitPerMinute ? `${key.rateLimitPerMinute}/min` : "—"}
+                    </td>
+                    <td className={`${td} text-[12px] text-muted`}>{relativeTime(key.lastUsedAt)}</td>
+                    <td className={`${td} text-[12px] text-muted`}>{formatDate(key.createdAt)}</td>
+                    <td className={`${td} text-right`}>
+                      {key.isActive && (
+                        <button className={btn.danger} onClick={() => revoke(key.id)}>
+                          Revoke
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </Card>
 
-      <Card title="Quick test" subtitle="PowerShell">
-        <pre className="overflow-auto rounded-lg border border-white/[0.06] bg-black/50 p-3 font-mono text-[11px] leading-relaxed text-zinc-400">
+      <Card title="Quick test" subtitle="PowerShell · same request shape as OpenAI">
+        <CodeBlock>
 {`$key = "rudra_..."
 Invoke-RestMethod http://localhost:5080/v1/chat/completions \`
   -Method Post -ContentType "application/json" \`
   -Headers @{ Authorization = "Bearer $key" } \`
   -Body '{"model":"qwen3-0.6b-q4_k_m","messages":[{"role":"user","content":"Hello"}]}'`}
-        </pre>
+        </CodeBlock>
+        <p className="mt-2.5 text-[11.5px] text-muted/70">
+          Port 5080 is bound to loopback only. From inside the Docker network use{" "}
+          <span className="font-mono text-fg/80">http://backend:8080/v1</span>.
+        </p>
       </Card>
     </div>
   );

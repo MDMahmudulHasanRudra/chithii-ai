@@ -3,7 +3,19 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, formatDate } from "@/lib/api";
 import type { UsageLog } from "@/lib/types";
-import { Badge, Card, Empty, ErrorNote, btn } from "@/components/ui";
+import {
+  Badge,
+  Card,
+  Empty,
+  ErrorNote,
+  Icon,
+  Notice,
+  PageHeader,
+  Stat,
+  btn,
+  td,
+  th,
+} from "@/components/ui";
 
 export default function UsagePage() {
   const [logs, setLogs] = useState<UsageLog[]>([]);
@@ -38,78 +50,87 @@ export default function UsagePage() {
       requests: acc.requests + 1,
       tokens: acc.tokens + log.totalTokens,
       ms: acc.ms + log.durationMs,
+      failed: acc.failed + (log.statusCode >= 400 ? 1 : 0),
     }),
-    { requests: 0, tokens: 0, ms: 0 }
+    { requests: 0, tokens: 0, ms: 0, failed: 0 }
   );
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="text-lg font-semibold tracking-tight text-zinc-100">Usage</h1>
-          <p className="mt-0.5 text-sm text-zinc-500">Per-request accounting for the last 200 calls.</p>
-        </div>
-        <div className="flex gap-2">
-          <button className={btn.ghost} onClick={load}>
-            Refresh
-          </button>
-          <button className={btn.danger} onClick={clear}>
-            Clear logs
-          </button>
-        </div>
-      </div>
+    <div className="space-y-5">
+      <PageHeader
+        eyebrow="accounting"
+        title="Usage"
+        description="Per-request tokens and latency for the 200 most recent completions."
+        actions={
+          <>
+            <button className={btn.ghost} onClick={load}>
+              <Icon name="refresh" className="h-3.5 w-3.5" />
+              Refresh
+            </button>
+            <button className={btn.danger} onClick={clear}>
+              <Icon name="trash" className="h-3.5 w-3.5" />
+              Clear logs
+            </button>
+          </>
+        }
+      />
 
       <ErrorNote message={error} />
-      {notice && <p className="text-xs text-emerald-300">{notice}</p>}
+      <Notice message={notice} />
 
-      <div className="grid gap-4 sm:grid-cols-3">
-        <div className="rounded-2xl border border-white/[0.07] bg-[#0d0f12] px-5 py-4">
-          <p className="text-[11px] uppercase tracking-wider text-zinc-500">Requests</p>
-          <p className="mt-2 text-2xl font-semibold text-zinc-100">{totals.requests}</p>
-        </div>
-        <div className="rounded-2xl border border-white/[0.07] bg-[#0d0f12] px-5 py-4">
-          <p className="text-[11px] uppercase tracking-wider text-zinc-500">Tokens</p>
-          <p className="mt-2 text-2xl font-semibold text-zinc-100">{totals.tokens.toLocaleString()}</p>
-        </div>
-        <div className="rounded-2xl border border-white/[0.07] bg-[#0d0f12] px-5 py-4">
-          <p className="text-[11px] uppercase tracking-wider text-zinc-500">Avg duration</p>
-          <p className="mt-2 text-2xl font-semibold text-zinc-100">
-            {totals.requests ? Math.round(totals.ms / totals.requests) : 0} ms
-          </p>
-        </div>
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <Stat label="Requests" value={totals.requests.toLocaleString()} icon="usage" />
+        <Stat label="Tokens" value={totals.tokens.toLocaleString()} icon="spark" />
+        <Stat
+          label="Avg latency"
+          value={`${totals.requests ? Math.round(totals.ms / totals.requests) : 0} ms`}
+          icon="power"
+        />
+        <Stat
+          label="Failures"
+          value={totals.failed}
+          tone={totals.failed > 0 ? "bad" : "good"}
+          icon="warning"
+        />
       </div>
 
-      <Card title="Requests" bodyClassName="p-0">
+      <Card title="Request log" subtitle="Newest first" bodyClassName="p-0">
         {logs.length === 0 ? (
-          <div className="p-5">
-            <Empty title="No requests recorded yet" />
+          <div className="p-4">
+            <Empty title="No requests recorded yet" hint="Chat or call /v1 to generate traffic." />
           </div>
         ) : (
           <div className="max-h-[32rem] overflow-auto">
-            <table className="w-full text-sm">
-              <thead className="sticky top-0 bg-[#0d0f12]">
-                <tr className="border-b border-white/[0.06] text-left text-[11px] uppercase tracking-wider text-zinc-500">
-                  <th className="px-5 py-2.5 font-medium">Time</th>
-                  <th className="px-3 py-2.5 font-medium">Endpoint</th>
-                  <th className="px-3 py-2.5 font-medium">Key</th>
-                  <th className="px-3 py-2.5 font-medium">Status</th>
-                  <th className="px-3 py-2.5 font-medium">In</th>
-                  <th className="px-3 py-2.5 font-medium">Out</th>
-                  <th className="px-5 py-2.5 text-right font-medium">Duration</th>
+            <table className="w-full min-w-[48rem]">
+              <thead className="sticky top-0 z-10 bg-card">
+                <tr>
+                  <th className={th}>Time</th>
+                  <th className={th}>Endpoint</th>
+                  <th className={th}>Key</th>
+                  <th className={th}>Status</th>
+                  <th className={th}>In</th>
+                  <th className={th}>Out</th>
+                  <th className={`${th} text-right`}>Duration</th>
                 </tr>
               </thead>
               <tbody>
                 {logs.map((log) => (
-                  <tr key={log.id} className="border-b border-white/[0.03] last:border-0">
-                    <td className="whitespace-nowrap px-5 py-2.5 text-xs text-zinc-500">{formatDate(log.createdAt)}</td>
-                    <td className="px-3 py-2.5 font-mono text-xs text-zinc-300">{log.endpoint}</td>
-                    <td className="px-3 py-2.5 text-xs text-zinc-500">{log.keyName ?? "admin"}</td>
-                    <td className="px-3 py-2.5">
+                  <tr key={log.id} className="transition-colors hover:bg-raised/30">
+                    <td className={`${td} whitespace-nowrap font-mono text-[11px] text-muted`}>
+                      {formatDate(log.createdAt)}
+                    </td>
+                    <td className={`${td} font-mono text-[11.5px] text-fg/85`}>{log.endpoint}</td>
+                    <td className={`${td} text-[12px] text-muted`}>{log.keyName ?? "admin"}</td>
+                    <td className={td}>
                       <Badge tone={log.statusCode < 400 ? "good" : "bad"}>{log.statusCode}</Badge>
                     </td>
-                    <td className="px-3 py-2.5 text-zinc-400">{log.promptTokens}</td>
-                    <td className="px-3 py-2.5 text-zinc-400">{log.completionTokens}</td>
-                    <td className="px-5 py-2.5 text-right text-zinc-500">{log.durationMs} ms</td>
+                    <td className={`${td} font-mono text-[11.5px] text-muted`}>{log.promptTokens}</td>
+                    <td className={`${td} font-mono text-[11.5px] text-muted`}>
+                      {log.completionTokens}
+                    </td>
+                    <td className={`${td} text-right font-mono text-[11.5px] text-muted`}>
+                      {log.durationMs} ms
+                    </td>
                   </tr>
                 ))}
               </tbody>

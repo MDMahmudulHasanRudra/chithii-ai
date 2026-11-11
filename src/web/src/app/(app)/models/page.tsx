@@ -3,7 +3,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, formatBytes, relativeTime } from "@/lib/api";
 import type { InferenceStatus, Model } from "@/lib/types";
-import { Badge, Card, Empty, ErrorNote, Spinner, btn } from "@/components/ui";
+import {
+  Badge,
+  Card,
+  CodeBlock,
+  Empty,
+  ErrorNote,
+  Icon,
+  Notice,
+  PageHeader,
+  Spinner,
+  btn,
+  td,
+  th,
+} from "@/components/ui";
 
 export default function ModelsPage() {
   const [models, setModels] = useState<Model[]>([]);
@@ -66,122 +79,165 @@ export default function ModelsPage() {
     });
   }
 
+  const running = status?.running ?? false;
+
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="text-lg font-semibold tracking-tight text-zinc-100">Models</h1>
-          <p className="mt-0.5 text-sm text-zinc-500">GGUF registry and llama.cpp lifecycle.</p>
-        </div>
-        <div className="flex gap-2">
-          <button className={btn.ghost} onClick={() => run("scan", () => api("/api/models/scan", { method: "POST" }))} disabled={busy !== null}>
-            {busy === "scan" ? <Spinner /> : null} Rescan folder
-          </button>
-          <button className={btn.ghost} onClick={() => fileRef.current?.click()} disabled={busy !== null}>
-            {busy === "import" ? <Spinner /> : null} Import GGUF
-          </button>
-          <button
-            className={btn.ghost}
-            onClick={() => run("unload", () => api("/api/models/unload", { method: "POST" }))}
-            disabled={busy !== null || !status?.running}
-          >
-            Unload
-          </button>
-          <input
-            ref={fileRef}
-            type="file"
-            accept=".gguf"
-            className="hidden"
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              if (file) upload(file);
-              e.target.value = "";
-            }}
-          />
-        </div>
-      </div>
+    <div className="space-y-5">
+      <PageHeader
+        eyebrow="inference"
+        title="Models"
+        description="GGUF registry on disk and the llama.cpp process that serves one of them at a time."
+        actions={
+          <>
+            <button
+              className={btn.ghost}
+              onClick={() => run("scan", () => api("/api/models/scan", { method: "POST" }))}
+              disabled={busy !== null}
+            >
+              {busy === "scan" ? <Spinner /> : <Icon name="refresh" className="h-3.5 w-3.5" />}
+              Rescan
+            </button>
+            <button
+              className={btn.ghost}
+              onClick={() => fileRef.current?.click()}
+              disabled={busy !== null}
+            >
+              {busy === "import" ? <Spinner /> : <Icon name="upload" className="h-3.5 w-3.5" />}
+              Import
+            </button>
+            <button
+              className={btn.danger}
+              onClick={() => run("unload", () => api("/api/models/unload", { method: "POST" }))}
+              disabled={busy !== null || !running}
+            >
+              Unload
+            </button>
+            <input
+              ref={fileRef}
+              type="file"
+              accept=".gguf"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) upload(file);
+                e.target.value = "";
+              }}
+            />
+          </>
+        }
+      />
 
       <ErrorNote message={error} />
-      {notice && (
-        <p className="rounded-lg border border-indigo-500/25 bg-indigo-500/10 px-3 py-2 text-xs text-indigo-200">
-          {notice}
-        </p>
-      )}
+      <Notice message={notice} />
 
       <Card
         title="Runtime"
-        subtitle={status?.running ? `Serving ${status.modelSlug} on port ${status.port}` : "No model loaded"}
-        action={status?.running ? <Badge tone="good">running</Badge> : <Badge tone="warn">stopped</Badge>}
+        subtitle={
+          running
+            ? `Serving ${status?.modelSlug} on 127.0.0.1:${status?.port}`
+            : "No model resident — chat is disabled until one is loaded"
+        }
+        action={
+          <Badge tone={running ? "good" : "warn"} dot>
+            {running ? "running" : "stopped"}
+          </Badge>
+        }
       >
-        <div className="grid gap-4 sm:grid-cols-4">
-          <div>
-            <p className="text-xs text-zinc-500">PID</p>
-            <p className="mt-1 font-mono text-sm text-zinc-300">{status?.pid ?? "—"}</p>
-          </div>
-          <div>
-            <p className="text-xs text-zinc-500">Port</p>
-            <p className="mt-1 font-mono text-sm text-zinc-300">{status?.port ?? "—"}</p>
-          </div>
-          <div>
-            <p className="text-xs text-zinc-500">Loaded</p>
-            <p className="mt-1 text-sm text-zinc-300">{relativeTime(status?.startedAt)}</p>
-          </div>
-          <div>
-            <p className="text-xs text-zinc-500">Models</p>
-            <p className="mt-1 text-sm text-zinc-300">{models.length}</p>
-          </div>
+        <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+          <RuntimeStat label="PID" value={status?.pid ?? "—"} />
+          <RuntimeStat label="Port" value={status?.port ?? "—"} />
+          <RuntimeStat label="Loaded" value={relativeTime(status?.startedAt)} />
+          <RuntimeStat label="Registered" value={models.length} />
         </div>
 
         {log.length > 0 && (
-          <pre className="mt-4 max-h-40 overflow-auto rounded-lg border border-white/[0.06] bg-black/50 p-3 font-mono text-[11px] leading-relaxed text-zinc-500">
-            {log.join("\n")}
-          </pre>
+          <CodeBlock className="mt-4 max-h-40">
+            {log.map((line, index) => (
+              <span key={index} className="block whitespace-pre-wrap text-muted/80">
+                <span className="mr-2 select-none text-muted/35">{String(index + 1).padStart(2, "0")}</span>
+                {line}
+              </span>
+            ))}
+          </CodeBlock>
         )}
       </Card>
 
-      <Card title="Registry" subtitle="Files found under the models directory" bodyClassName="p-0">
+      <Card
+        title="Registry"
+        subtitle="Files discovered under the mounted models directory"
+        action={<Badge>{models.length} GGUF</Badge>}
+        bodyClassName="p-0"
+      >
         {models.length === 0 ? (
-          <div className="p-5">
-            <Empty title="No GGUF files yet" hint="Drop a .gguf into the models folder and press Rescan." />
+          <div className="p-4">
+            <Empty
+              title="No GGUF files found"
+              hint="Drop a .gguf into ./models on the host, then press Rescan."
+            />
           </div>
         ) : (
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-white/[0.06] text-left text-[11px] uppercase tracking-wider text-zinc-500">
-                <th className="px-5 py-2.5 font-medium">Model</th>
-                <th className="px-3 py-2.5 font-medium">Quant</th>
-                <th className="px-3 py-2.5 font-medium">Size</th>
-                <th className="px-3 py-2.5 font-medium">Last loaded</th>
-                <th className="px-5 py-2.5 text-right font-medium">Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              {models.map((model) => (
-                <tr key={model.id} className="border-b border-white/[0.03] last:border-0">
-                  <td className="px-5 py-3">
-                    <p className="font-medium text-zinc-200">{model.displayName}</p>
-                    <p className="font-mono text-[11px] text-zinc-600">{model.slug}</p>
-                  </td>
-                  <td className="px-3 py-3">
-                    <Badge>{model.quantization ?? "—"}</Badge>
-                  </td>
-                  <td className="px-3 py-3 text-zinc-400">{formatBytes(model.sizeBytes)}</td>
-                  <td className="px-3 py-3 text-zinc-500">{relativeTime(model.lastLoadedAt)}</td>
-                  <td className="px-5 py-3 text-right">
-                    {model.loaded ? (
-                      <Badge tone="good">loaded</Badge>
-                    ) : (
-                      <button className={btn.primary} onClick={() => load(model)} disabled={busy !== null}>
-                        {busy === model.id ? <Spinner /> : null} Load
-                      </button>
-                    )}
-                  </td>
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[44rem]">
+              <thead>
+                <tr>
+                  <th className={th}>Model</th>
+                  <th className={th}>Quant</th>
+                  <th className={th}>Size</th>
+                  <th className={th}>Last loaded</th>
+                  <th className={`${th} text-right`}>State</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {models.map((model) => (
+                  <tr key={model.id} className="transition-colors hover:bg-raised/30">
+                    <td className={td}>
+                      <p className="font-medium text-fg">{model.displayName}</p>
+                      <p className="font-mono text-[11px] text-muted/70">{model.slug}</p>
+                    </td>
+                    <td className={td}>
+                      <Badge>{model.quantization ?? "—"}</Badge>
+                    </td>
+                    <td className={`${td} font-mono text-[11.5px] text-muted`}>
+                      {formatBytes(model.sizeBytes)}
+                    </td>
+                    <td className={`${td} text-[12px] text-muted`}>{relativeTime(model.lastLoadedAt)}</td>
+                    <td className={`${td} text-right`}>
+                      {model.loaded ? (
+                        <Badge tone="good" dot>
+                          loaded
+                        </Badge>
+                      ) : (
+                        <button
+                          className={btn.primary}
+                          onClick={() => load(model)}
+                          disabled={busy !== null}
+                        >
+                          {busy === model.id ? <Spinner /> : null} Load
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </Card>
+
+      <p className="flex items-start gap-2 text-[11.5px] leading-relaxed text-muted/70">
+        <Icon name="warning" className="mt-px h-3.5 w-3.5 shrink-0" />
+        Switching models stops the current process first, so the old weights leave memory before the
+        new ones are mapped. Only one model is resident at a time by design.
+      </p>
+    </div>
+  );
+}
+
+function RuntimeStat({ label, value }: { label: string; value: React.ReactNode }) {
+  return (
+    <div className="min-w-0">
+      <p className="text-[10.5px] uppercase tracking-[0.1em] text-muted/75">{label}</p>
+      <p className="mt-1 truncate font-mono text-[12px] text-fg/90">{value}</p>
     </div>
   );
 }

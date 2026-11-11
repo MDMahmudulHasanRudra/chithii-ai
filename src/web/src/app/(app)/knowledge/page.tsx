@@ -3,7 +3,21 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, formatBytes, formatDate } from "@/lib/api";
 import type { KnowledgeDocument } from "@/lib/types";
-import { Card, Empty, ErrorNote, Spinner, btn, input } from "@/components/ui";
+import {
+  Badge,
+  Card,
+  Empty,
+  ErrorNote,
+  Field,
+  Icon,
+  Notice,
+  PageHeader,
+  Spinner,
+  btn,
+  input,
+  td,
+  th,
+} from "@/components/ui";
 
 export default function KnowledgePage() {
   const [documents, setDocuments] = useState<KnowledgeDocument[]>([]);
@@ -12,6 +26,7 @@ export default function KnowledgePage() {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [dragging, setDragging] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const load = useCallback(async () => {
@@ -38,7 +53,7 @@ export default function KnowledgePage() {
         method: "POST",
         json: { title: title || "Pasted note", content: text },
       });
-      setNotice(`Added (${created.chunkCount} chunks).`);
+      setNotice(`Added document — ${created.chunkCount} chunks indexed.`);
       setTitle("");
       setText("");
       await load();
@@ -76,57 +91,96 @@ export default function KnowledgePage() {
   }
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-lg font-semibold tracking-tight text-zinc-100">Knowledge</h1>
-        <p className="mt-0.5 text-sm text-zinc-500">
-          Reference material injected into chats when the Knowledge toggle is on.
-        </p>
-      </div>
+    <div className="space-y-5">
+      <PageHeader
+        eyebrow="context"
+        title="Knowledge"
+        description="Reference material retrieved and injected into a chat when the Knowledge toggle is on."
+        actions={<Badge>{documents.length} documents</Badge>}
+      />
 
-      <div className="rounded-xl border border-amber-500/25 bg-amber-500/[0.07] px-4 py-2.5 text-xs text-amber-200/90">
-        Retrieval is keyword-based right now. True vector RAG needs an embedding model, which is not installed yet.
+      <div className="flex items-start gap-2 rounded-lg border border-warn/30 bg-warn/[0.07] px-3.5 py-2.5 text-[12px] leading-relaxed text-warn/90">
+        <Icon name="warning" className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+        <span>
+          Retrieval is keyword-based right now — chunks are ranked by term overlap. True vector RAG
+          needs an embedding model, which is not installed yet.
+        </span>
       </div>
 
       <ErrorNote message={error} />
-      {notice && <p className="text-xs text-emerald-300">{notice}</p>}
+      <Notice message={notice} />
 
-      <div className="grid gap-4 lg:grid-cols-2">
-        <Card title="Paste text" subtitle="Markdown or plain text">
+      <div className="grid gap-3 lg:grid-cols-2">
+        <Card title="Paste text" subtitle="Markdown, plain text or notes">
           <form onSubmit={addText} className="space-y-3">
-            <input
-              className={input}
-              placeholder="Title (optional)"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-            />
-            <textarea
-              className={`${input} h-40 resize-none`}
-              placeholder="Paste documentation, notes or a knowledge article…"
-              value={text}
-              onChange={(e) => setText(e.target.value)}
-              required
-            />
-            <button type="submit" className={btn.primary} disabled={busy !== null || !text.trim()}>
-              {busy === "text" ? <Spinner /> : null} Add document
-            </button>
+            <Field label="Title">
+              <input
+                className={input}
+                placeholder="Optional — defaults to “Pasted note”"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+              />
+            </Field>
+            <Field label="Content">
+              <textarea
+                className={`${input} h-40 resize-none`}
+                placeholder="Paste documentation, a runbook or a knowledge article…"
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+                required
+              />
+            </Field>
+            <div className="flex items-center justify-between gap-3">
+              <span className="font-mono text-[10.5px] text-muted/60">
+                {text.length.toLocaleString()} chars
+              </span>
+              <button type="submit" className={btn.primary} disabled={busy !== null || !text.trim()}>
+                {busy === "text" ? <Spinner /> : <Icon name="plus" className="h-3.5 w-3.5" />}
+                Add document
+              </button>
+            </div>
           </form>
         </Card>
 
-        <Card title="Upload file" subtitle=".txt, .md and other plain-text formats (max 8 MB)">
+        <Card title="Upload file" subtitle="Plain text formats · 8 MB limit">
           <div
-            className="flex h-40 cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-white/10 text-center transition hover:border-indigo-400/40 hover:bg-white/[0.02]"
+            role="button"
+            tabIndex={0}
+            className={`flex h-[15.5rem] cursor-pointer flex-col items-center justify-center gap-2 rounded-lg border border-dashed text-center transition-colors ${
+              dragging
+                ? "border-accent/60 bg-accent/[0.06]"
+                : "border-line hover:border-accent/40 hover:bg-raised/40"
+            }`}
             onClick={() => fileRef.current?.click()}
-            onDragOver={(e) => e.preventDefault()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                fileRef.current?.click();
+              }
+            }}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragging(true);
+            }}
+            onDragLeave={() => setDragging(false)}
             onDrop={(e) => {
               e.preventDefault();
+              setDragging(false);
               const file = e.dataTransfer.files?.[0];
               if (file) upload(file);
             }}
           >
-            {busy === "upload" ? <Spinner className="h-5 w-5 text-zinc-400" /> : null}
-            <p className="text-sm text-zinc-400">Click or drop a file here</p>
-            <p className="text-xs text-zinc-600">Content is chunked and stored in PostgreSQL</p>
+            {busy === "upload" ? (
+              <Spinner className="h-5 w-5 text-accent" />
+            ) : (
+              <span className="grid h-9 w-9 place-items-center rounded-lg border border-line bg-raised text-muted">
+                <Icon name="upload" className="h-4 w-4" />
+              </span>
+            )}
+            <p className="text-[13px] text-fg">Click or drop a file here</p>
+            <p className="max-w-[16rem] text-[11.5px] leading-relaxed text-muted/70">
+              .txt .md .markdown .json .csv .log — content is chunked and stored in PostgreSQL
+            </p>
           </div>
           <input
             ref={fileRef}
@@ -142,40 +196,44 @@ export default function KnowledgePage() {
         </Card>
       </div>
 
-      <Card title="Documents" subtitle={`${documents.length} stored`} bodyClassName="p-0">
+      <Card title="Documents" subtitle="Stored and available for retrieval" bodyClassName="p-0">
         {documents.length === 0 ? (
-          <div className="p-5">
+          <div className="p-4">
             <Empty title="No documents yet" hint="Upload a file or paste text above." />
           </div>
         ) : (
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-white/[0.06] text-left text-[11px] uppercase tracking-wider text-zinc-500">
-                <th className="px-5 py-2.5 font-medium">Title</th>
-                <th className="px-3 py-2.5 font-medium">File</th>
-                <th className="px-3 py-2.5 font-medium">Chunks</th>
-                <th className="px-3 py-2.5 font-medium">Size</th>
-                <th className="px-3 py-2.5 font-medium">Added</th>
-                <th className="px-5 py-2.5 text-right font-medium">Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              {documents.map((doc) => (
-                <tr key={doc.id} className="border-b border-white/[0.03] last:border-0">
-                  <td className="px-5 py-3 text-zinc-200">{doc.title}</td>
-                  <td className="px-3 py-3 font-mono text-xs text-zinc-500">{doc.fileName}</td>
-                  <td className="px-3 py-3 text-zinc-400">{doc.chunkCount}</td>
-                  <td className="px-3 py-3 text-zinc-400">{formatBytes(doc.sizeBytes)}</td>
-                  <td className="px-3 py-3 text-zinc-500">{formatDate(doc.createdAt)}</td>
-                  <td className="px-5 py-3 text-right">
-                    <button className={btn.danger} onClick={() => remove(doc.id)}>
-                      Delete
-                    </button>
-                  </td>
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[42rem]">
+              <thead>
+                <tr>
+                  <th className={th}>Title</th>
+                  <th className={th}>File</th>
+                  <th className={th}>Chunks</th>
+                  <th className={th}>Size</th>
+                  <th className={th}>Added</th>
+                  <th className={`${th} text-right`}>Action</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {documents.map((doc) => (
+                  <tr key={doc.id} className="transition-colors hover:bg-raised/30">
+                    <td className={`${td} font-medium text-fg`}>{doc.title}</td>
+                    <td className={`${td} font-mono text-[11px] text-muted`}>{doc.fileName}</td>
+                    <td className={`${td} font-mono text-[11.5px] text-muted`}>{doc.chunkCount}</td>
+                    <td className={`${td} font-mono text-[11.5px] text-muted`}>
+                      {formatBytes(doc.sizeBytes)}
+                    </td>
+                    <td className={`${td} text-[12px] text-muted`}>{formatDate(doc.createdAt)}</td>
+                    <td className={`${td} text-right`}>
+                      <button className={btn.danger} onClick={() => remove(doc.id)}>
+                        Delete
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </Card>
     </div>

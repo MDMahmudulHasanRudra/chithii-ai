@@ -3,7 +3,18 @@
 import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import type { AppSettings } from "@/lib/types";
-import { Card, Empty, ErrorNote, Spinner, btn, input } from "@/components/ui";
+import {
+  Card,
+  Empty,
+  ErrorNote,
+  Field,
+  Icon,
+  Notice,
+  PageHeader,
+  Spinner,
+  btn,
+  input,
+} from "@/components/ui";
 
 export default function SettingsPage() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
@@ -40,106 +51,131 @@ export default function SettingsPage() {
     }
   }
 
-  if (!settings) {
-    return (
-      <div className="space-y-6">
-        <h1 className="text-lg font-semibold tracking-tight text-zinc-100">Settings</h1>
-        <ErrorNote message={error} />
-        {!error && <Empty title="Loading…" />}
-      </div>
-    );
-  }
-
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-lg font-semibold tracking-tight text-zinc-100">Settings</h1>
-        <p className="mt-0.5 text-sm text-zinc-500">Runtime and generation defaults, stored in PostgreSQL.</p>
-      </div>
+    <div className="space-y-5">
+      <PageHeader
+        eyebrow="configuration"
+        title="Settings"
+        description="Runtime flags and generation defaults, persisted in PostgreSQL and read by every request."
+      />
 
       <ErrorNote message={error} />
-      {notice && (
-        <p className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
-          {notice}
-        </p>
-      )}
+      <Notice message={notice} />
 
-      <form onSubmit={save} className="space-y-4">
-        <Card title="Runtime" subtitle="Applied when llama-server starts">
-          <div className="grid gap-4 sm:grid-cols-3">
-            <NumberField
-              label="Context size"
-              hint="Tokens (256 – 131072)"
-              value={settings.contextSize}
-              onChange={(v) => update("contextSize", v)}
-            />
-            <NumberField
-              label="GPU layers"
-              hint="99 = offload everything"
-              value={settings.gpuLayers}
-              onChange={(v) => update("gpuLayers", v)}
-            />
-            <NumberField
-              label="CPU threads"
-              hint="Physical cores work best"
-              value={settings.threads}
-              onChange={(v) => update("threads", v)}
-            />
-          </div>
-        </Card>
+      {!settings ? (
+        <Empty title="Loading settings…" />
+      ) : (
+        <form onSubmit={save} className="space-y-3">
+          <Card title="Runtime" subtitle="Passed to llama-server when a model is loaded">
+            <div className="grid gap-4 sm:grid-cols-3">
+              <NumberField
+                label="Context size"
+                hint="Tokens · 256 – 131072"
+                value={settings.contextSize}
+                onChange={(v) => update("contextSize", v)}
+              />
+              <NumberField
+                label="GPU layers"
+                hint="99 = offload everything"
+                value={settings.gpuLayers}
+                onChange={(v) => update("gpuLayers", v)}
+              />
+              <NumberField
+                label="CPU threads"
+                hint="Physical cores work best"
+                value={settings.threads}
+                onChange={(v) => update("threads", v)}
+              />
+            </div>
+            <p className="mt-3 flex items-start gap-1.5 text-[11.5px] text-muted/65">
+              <Icon name="warning" className="mt-px h-3 w-3 shrink-0" />
+              These three values only take effect on the next model load.
+            </p>
+          </Card>
 
-        <Card title="Generation" subtitle="Defaults for new requests; callers can override">
-          <div className="grid gap-4 sm:grid-cols-2">
-            <NumberField
-              label="Temperature"
-              hint="0 – 2"
-              step="0.05"
-              value={settings.temperature}
-              onChange={(v) => update("temperature", v)}
-            />
-            <NumberField
-              label="Max tokens"
-              hint="Per response"
-              value={settings.maxTokens}
-              onChange={(v) => update("maxTokens", v)}
-            />
-          </div>
+          <Card title="Generation" subtitle="Defaults for new requests — API callers can override per call">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <NumberField
+                label="Temperature"
+                hint="0 – 2 · higher is more random"
+                step="0.05"
+                value={settings.temperature}
+                onChange={(v) => update("temperature", v)}
+              />
+              <NumberField
+                label="Max tokens"
+                hint="Upper bound per response"
+                value={settings.maxTokens}
+                onChange={(v) => update("maxTokens", v)}
+              />
+            </div>
 
-          <label className="mt-4 block">
-            <span className="mb-1.5 block text-xs font-medium text-zinc-400">System prompt</span>
-            <textarea
-              className={`${input} h-28 resize-none`}
-              value={settings.systemPrompt}
-              onChange={(e) => update("systemPrompt", e.target.value)}
-            />
-          </label>
+            <div className="mt-4">
+              <Field label="System prompt">
+                <textarea
+                  className={`${input} h-28 resize-none`}
+                  value={settings.systemPrompt}
+                  onChange={(e) => update("systemPrompt", e.target.value)}
+                />
+              </Field>
+            </div>
 
-          <label className="mt-4 flex cursor-pointer items-start gap-3 rounded-lg border border-white/[0.07] bg-white/[0.02] p-3">
-            <input
-              type="checkbox"
-              className="mt-0.5 h-4 w-4 accent-indigo-500"
-              checked={settings.enableThinking}
-              onChange={(e) => update("enableThinking", e.target.checked)}
-            />
-            <span>
-              <span className="block text-sm text-zinc-200">Show model reasoning</span>
-              <span className="block text-xs text-zinc-500">
-                Qwen3 emits chain-of-thought into a separate channel. Off gives faster, direct answers;
-                on streams the reasoning first and returns an empty visible answer for very small token budgets.
+            <label className="mt-3 flex cursor-pointer items-start gap-3 rounded-lg border border-line bg-base/40 p-3 transition-colors hover:border-line-strong">
+              <input
+                type="checkbox"
+                className="mt-0.5 h-3.5 w-3.5 accent-[#22c55e]"
+                checked={settings.enableThinking}
+                onChange={(e) => update("enableThinking", e.target.checked)}
+              />
+              <span className="min-w-0">
+                <span className="block text-[12.5px] font-medium text-fg">Model reasoning channel</span>
+                <span className="mt-0.5 block text-[11.5px] leading-relaxed text-muted">
+                  Qwen3 emits chain-of-thought separately. Off gives faster, direct answers; on
+                  streams reasoning first and may return a short visible answer.
+                </span>
               </span>
-            </span>
-          </label>
-        </Card>
+            </label>
+          </Card>
 
-        <div className="flex justify-end">
-          <button type="submit" className={btn.primary} disabled={busy}>
-            {busy ? <Spinner /> : null} Save settings
-          </button>
-        </div>
-      </form>
+          <div className="flex items-center justify-end gap-2">
+            <span className="mr-auto font-mono text-[10.5px] text-muted/55">
+              changes are stored immediately on save
+            </span>
+            <button type="submit" className={btn.primary} disabled={busy}>
+              {busy ? <Spinner /> : <Icon name="check" className="h-3.5 w-3.5" />} Save settings
+            </button>
+          </div>
+        </form>
+      )}
 
       <PasswordCard />
     </div>
+  );
+}
+
+function NumberField({
+  label,
+  hint,
+  value,
+  onChange,
+  step = "1",
+}: {
+  label: string;
+  hint: string;
+  value: number;
+  onChange: (value: number) => void;
+  step?: string;
+}) {
+  return (
+    <Field label={label} hint={hint}>
+      <input
+        type="number"
+        step={step}
+        className={`${input} font-mono`}
+        value={value}
+        onChange={(e) => onChange(Number(e.target.value))}
+      />
+    </Field>
   );
 }
 
@@ -172,11 +208,13 @@ function PasswordCard() {
   }
 
   return (
-    <Card title="Account" subtitle="The console still uses the seeded admin credentials until you change them">
+    <Card
+      title="Account"
+      subtitle="The console keeps the seeded admin credentials until you change them here"
+    >
       <form onSubmit={submit} className="space-y-3">
         <div className="grid gap-3 sm:grid-cols-2">
-          <label className="block">
-            <span className="mb-1.5 block text-xs font-medium text-zinc-400">Current password</span>
+          <Field label="Current password">
             <input
               className={input}
               type="password"
@@ -185,9 +223,8 @@ function PasswordCard() {
               autoComplete="current-password"
               required
             />
-          </label>
-          <label className="block">
-            <span className="mb-1.5 block text-xs font-medium text-zinc-400">New password</span>
+          </Field>
+          <Field label="New password" hint="Minimum 4 characters">
             <input
               className={input}
               type="password"
@@ -197,44 +234,16 @@ function PasswordCard() {
               minLength={4}
               required
             />
-          </label>
+          </Field>
         </div>
 
         <ErrorNote message={error} />
-        {message && <p className="text-xs text-emerald-300">{message}</p>}
+        {message && <p className="text-[12px] text-accent">{message}</p>}
 
         <button type="submit" className={btn.ghost} disabled={busy}>
-          {busy ? <Spinner /> : null} Update password
+          {busy ? <Spinner /> : <Icon name="keys" className="h-3.5 w-3.5" />} Update password
         </button>
       </form>
     </Card>
-  );
-}
-
-function NumberField({
-  label,
-  hint,
-  value,
-  onChange,
-  step = "1",
-}: {
-  label: string;
-  hint: string;
-  value: number;
-  onChange: (value: number) => void;
-  step?: string;
-}) {
-  return (
-    <label className="block">
-      <span className="mb-1.5 block text-xs font-medium text-zinc-400">{label}</span>
-      <input
-        type="number"
-        step={step}
-        className={input}
-        value={value}
-        onChange={(e) => onChange(Number(e.target.value))}
-      />
-      <span className="mt-1 block text-[11px] text-zinc-600">{hint}</span>
-    </label>
   );
 }
