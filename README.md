@@ -64,6 +64,30 @@ cd src/web
 npm run dev
 ```
 
+## Database schema
+
+Created by `Migrations/…_InitialCreate`, applied to PostgreSQL:
+
+| Table           | Purpose                                              |
+| --------------- | ---------------------------------------------------- |
+| `Users`         | Admin + user accounts (email, password hash, role)     |
+| `ApiKeys`       | SHA-256 hashed keys, prefix, rate limit, revocation    |
+| `Models`        | GGUF registry: slug, path, quantization, defaults      |
+| `ChatSessions`  | Conversation header (user, model, title)               |
+| `ChatMessages`  | Messages + `reasoning_content` + token counts          |
+| `UsageLogs`     | Per-request tokens, duration, status code              |
+| `SystemSettings`| Runtime key/value settings                             |
+
+Migrations (tool already installed globally as `dotnet-ef`):
+
+```powershell
+cd src/RudraAI.Api
+dotnet ef migrations add <Name>
+dotnet ef database update
+```
+
+`GET http://localhost:5080/health` → `{ status, service, database, time }` (503 when the DB is down).
+
 ## Secrets
 
 `.env` holds the generated PostgreSQL password and the EF Core connection string
