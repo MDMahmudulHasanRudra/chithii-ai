@@ -1,36 +1,41 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Rudra AI console
 
-## Getting Started
+The web interface of Rudra AI: chat, models, knowledge, API keys, usage, settings and the code workspace.
+Next.js 16 (App Router), React 19 and Tailwind CSS 4. How to run the whole platform is in the
+[main README](../../README.md).
 
-First, run the development server:
+## Develop
+
+Start the API first (it listens on `http://localhost:5080`), then:
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+npm ci
+npm run dev        # http://localhost:3000
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Before you commit:
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+```bash
+npx next typegen   # once, creates the route types that tsc needs
+npx tsc --noEmit
+npx eslint src
+npm run build
+```
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## How it fits together
 
-## Learn More
+- The browser only talks to this server. `next.config.ts` forwards `/api/*` and `/v1/*` to the API.
+- `BACKEND_INTERNAL_URL` is the address of the API. It is read **at build time**. Default:
+  `http://localhost:5080`; the Dockerfile sets `http://backend:8080`.
+- `NEXT_PUBLIC_API_BASE` makes the browser call another address directly. Leave it empty normally.
+- Compression is off because it held back streamed answers. If you want compressed static files, let the
+  reverse proxy in front do it, but not for `text/event-stream`.
 
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+| Path | What is there |
+|---|---|
+| `src/app/(app)/` | Pages behind the sign-in |
+| `src/components/Shell.tsx` | Menu, sign-in check and the model status that pages read with `useInferenceStatus()` |
+| `src/components/chat/` | Chat: streaming, Markdown, conversation list |
+| `src/components/ui.tsx` | Shared buttons, inputs, icons and cards |
+| `src/lib/api.ts` | `api()` and `apiFetch()`: requests with the session cookie and readable errors |
+| `src/app/globals.css` | Design tokens and Markdown styles |
