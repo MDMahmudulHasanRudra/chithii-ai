@@ -5,10 +5,8 @@ const backend = process.env.BACKEND_INTERNAL_URL ?? "http://localhost:5080";
 
 const nextConfig: NextConfig = {
   output: "standalone",
-  // Next's gzip also covers proxied text/event-stream and only flushes at the end, so a streamed
-  // answer arrived in one piece. There is no per-route switch. A reverse proxy in front of this
-  // server can compress the static files.
-  compress: false,
+  // Gzip stays on for pages and scripts. The API sends "no-transform" with every event stream,
+  // because gzip would hold a streamed answer back until it is complete.
   experimental: {
     // The proxy drops a request after 30 idle seconds by default. Loading a big model, or reading
     // a long prompt before the first token, takes longer. 0 does not mean "off" here.

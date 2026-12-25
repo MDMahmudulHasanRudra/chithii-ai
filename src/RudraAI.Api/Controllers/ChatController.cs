@@ -259,7 +259,8 @@ public class ChatController(
 
         // From here on the response has started: every failure must end as an "error" event.
         Response.Headers.ContentType = "text/event-stream";
-        Response.Headers.CacheControl = "no-cache";
+        // no-transform: a proxy that compresses the stream would hold it back until the end.
+        Response.Headers.CacheControl = "no-cache, no-transform";
         Response.Headers["X-Accel-Buffering"] = "no";
         HttpContext.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()?.DisableBuffering();
 
