@@ -1,8 +1,8 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState } from "react";
-import { api } from "@/lib/api";
+import { useRef, useState } from "react";
+import { ApiError, api, errorText } from "@/lib/api";
 import { ErrorNote, Icon, btn, input } from "@/components/ui";
 
 const stack = [
@@ -14,13 +14,18 @@ const stack = [
 
 export default function LoginPage() {
   const router = useRouter();
-  const [username, setUsername] = useState("admin");
-  const [password, setPassword] = useState("admin");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const sending = useRef(false);
+  const passwordRef = useRef<HTMLInputElement>(null);
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
+    // State arrives with the next render, which is too late for a fast double press.
+    if (sending.current) return;
+    sending.current = true;
     setBusy(true);
     setError(null);
 
@@ -28,13 +33,21 @@ export default function LoginPage() {
       await api("/api/auth/login", { method: "POST", json: { username, password } });
       router.replace("/dashboard");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Login failed");
+      const tooMany = err instanceof ApiError && err.status === 429;
+      setError(
+        tooMany
+          ? "Too many sign-in attempts. Wait a minute, then try again."
+          : errorText(err, "Sign-in failed. Try again.")
+      );
+      sending.current = false;
       setBusy(false);
+      passwordRef.current?.select();
     }
   }
 
   return (
-    <div className="relative grid min-h-dvh lg:grid-cols-[1.1fr_1fr]">
+    <main className="relative grid min-h-dvh lg:grid-cols-[1.1fr_1fr]">
+      <title>Sign in · Rudra AI</title>
       <div className="pointer-events-none absolute inset-0 bg-grid" aria-hidden="true" />
       <div
         className="pointer-events-none absolute -top-56 left-[10%] h-[26rem] w-[34rem] rounded-full bg-accent/[0.07] blur-[120px]"
@@ -59,13 +72,13 @@ export default function LoginPage() {
             <span className="h-1.5 w-1.5 rounded-full bg-accent pulse-dot" />
             running locally
           </p>
-          <h1 className="text-[34px] font-semibold leading-[1.12] tracking-tight text-fg">
+          <p className="text-[34px] font-semibold leading-[1.12] tracking-tight text-fg">
             Your models.
             <br />
             Your hardware.
             <br />
             <span className="text-accent">Your data.</span>
-          </h1>
+          </p>
           <p className="mt-4 max-w-md text-[13.5px] leading-relaxed text-muted">
             An inference console built around llama.cpp — no vendor account, no metered tokens, no
             request ever leaving the host.
@@ -77,7 +90,7 @@ export default function LoginPage() {
                 key={key}
                 className="flex items-baseline justify-between gap-4 bg-card px-3.5 py-2.5"
               >
-                <dt className="font-mono text-[10px] uppercase tracking-[0.16em] text-muted/70">
+                <dt className="font-mono text-[10px] uppercase tracking-[0.16em] text-muted">
                   {key}
                 </dt>
                 <dd className="font-mono text-[11.5px] text-fg/85">{value}</dd>
@@ -86,7 +99,7 @@ export default function LoginPage() {
           </dl>
         </div>
 
-        <p className="font-mono text-[10.5px] text-muted/60">
+        <p className="font-mono text-[10.5px] text-muted">
           v1.0 · docker compose · port 3000
         </p>
       </section>
@@ -100,7 +113,7 @@ export default function LoginPage() {
             <span className="text-[14px] font-semibold text-fg">Rudra AI</span>
           </div>
 
-          <h2 className="text-[19px] font-semibold tracking-tight text-fg">Sign in</h2>
+          <h1 className="text-[19px] font-semibold tracking-tight text-fg">Sign in</h1>
           <p className="mt-1 text-[12.5px] text-muted">
             Console access for this inference instance.
           </p>
@@ -112,7 +125,12 @@ export default function LoginPage() {
                 className={input}
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
+                name="username"
                 autoComplete="username"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                aria-invalid={error !== null}
                 autoFocus
                 required
               />
@@ -121,19 +139,23 @@ export default function LoginPage() {
             <label className="block">
               <span className="mb-1.5 block text-[11.5px] font-medium text-muted">Password</span>
               <input
+                ref={passwordRef}
                 className={input}
                 type="password"
+                name="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 autoComplete="current-password"
+                aria-invalid={error !== null}
                 required
               />
             </label>
 
+            {/* ErrorNote is a live region (role="alert"). */}
             <ErrorNote message={error} />
 
             <button type="submit" disabled={busy} className={`${btn.primary} w-full py-2.5`}>
-              {busy ? "Signing in…" : "Enter console"}
+              {busy ? "Signing in…" : "Sign in"}
               {!busy && <Icon name="arrow" className="h-3.5 w-3.5" />}
             </button>
           </form>
@@ -141,13 +163,12 @@ export default function LoginPage() {
           <div className="mt-5 flex items-start gap-2 rounded-lg border border-line bg-card/60 px-3 py-2.5">
             <Icon name="keys" className="mt-px h-3.5 w-3.5 shrink-0 text-muted" />
             <p className="text-[11.5px] leading-relaxed text-muted">
-              Default credentials{" "}
-              <span className="font-mono text-fg/85">admin / admin</span>. Change them under
-              Settings before exposing this instance.
+              First time here? The README explains how to get the first password. Change it in
+              Settings after you sign in.
             </p>
           </div>
         </div>
       </section>
-    </div>
+    </main>
   );
 }

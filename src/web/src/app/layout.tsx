@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { IBM_Plex_Sans, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
 
@@ -16,9 +16,26 @@ const mono = JetBrains_Mono({
   display: "swap",
 });
 
+// No title here: the pages are client components, so the shell and the sign-in page render
+// their own <title>. A second one from here would compete with it.
 export const metadata: Metadata = {
-  title: "Rudra AI",
-  description: "Self-hosted AI platform — .NET + llama.cpp + Next.js",
+  applicationName: "Rudra AI",
+  description: "Self-hosted AI platform: .NET, llama.cpp and Next.js.",
+  robots: { index: false, follow: false },
+  icons: {
+    icon: [
+      { url: "/favicon.ico", sizes: "32x32" },
+      { url: "/icon.svg", type: "image/svg+xml" },
+    ],
+    apple: "/apple-touch-icon.png",
+  },
+};
+
+export const viewport: Viewport = {
+  colorScheme: "dark",
+  themeColor: "#0f172a",
+  // The phone keyboard makes the page shorter instead of covering the text box.
+  interactiveWidget: "resizes-content",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
