@@ -248,12 +248,16 @@ public class ChatController(
 
         await db.SaveChangesAsync(ct);
 
+        var sampling = SamplingDefaults.For(status.ModelSlug, settings.EnableThinking);
         var completionRequest = new CompletionRequest
         {
             Model = status.ModelSlug,
             Messages = prompt.Turns,
             Temperature = settings.Temperature,
             MaxTokens = prompt.MaxTokens,
+            TopP = sampling?.TopP,
+            TopK = sampling?.TopK,
+            MinP = sampling?.MinP,
             EnableThinking = settings.EnableThinking
         };
 

@@ -1,5 +1,4 @@
 using System.Text;
-using System.Text.Json;
 
 namespace RudraAI.Api.Services;
 
@@ -273,34 +272,12 @@ internal static class ChatPromptBuilder
             "This conversation is too long for the model's context size. Start a new chat, send a shorter message, " +
             "or raise the context size in Settings and load the model again.",
         LlamaException { StatusCode: 503 } => "The model is still loading. Try again in a moment.",
-        LlamaException when ServerMessage(exception.Message) is { } detail => "The model server reported an error: " + detail,
+        LlamaException { StatusCode: LlamaException.Interrupted } =>
+            "The model stopped before the answer was complete. Check that it is still loaded, then try again.",
+        LlamaException { Detail: { } detail } => "The model server reported an error: " + detail,
         LlamaException => "The model server reported an error. Try again.",
         HttpRequestException or IOException => "The model server stopped responding. Check that a model is loaded, then try again.",
         OperationCanceledException or TimeoutException => "The model took too long to answer. Try again.",
         _ => "Something went wrong while answering. Try again."
     };
-
-    /// <summary>Takes error.message out of the JSON that llama.cpp answered with.</summary>
-    private static string? ServerMessage(string text)
-    {
-        var start = text.IndexOf('{');
-        if (start < 0)
-            return null;
-
-        try
-        {
-            using var doc = JsonDocument.Parse(text[start..]);
-            return doc.RootElement.TryGetProperty("error", out var error)
-                && error.ValueKind == JsonValueKind.Object
-                && error.TryGetProperty("message", out var message)
-                && message.ValueKind == JsonValueKind.String
-                && !string.IsNullOrWhiteSpace(message.GetString())
-                    ? message.GetString()
-                    : null;
-        }
-        catch (JsonException)
-        {
-            return null;
-        }
-    }
 }

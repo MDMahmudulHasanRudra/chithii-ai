@@ -123,6 +123,8 @@ public class OpenAiCompatController(
             return StatusCode(503, Error("No model is loaded on this instance.", "service_unavailable"));
 
         var settings = await settingsService.GetAsync(ct);
+        var thinking = request.ChatTemplateKwargs?.EnableThinking ?? settings.EnableThinking;
+        var sampling = SamplingDefaults.For(status.ModelSlug, thinking);
         var completionRequest = new CompletionRequest
         {
             // Only one model is loaded at a time, so it answers whatever name the client asked for.
@@ -130,9 +132,11 @@ public class OpenAiCompatController(
             Messages = turns,
             Temperature = request.Temperature ?? settings.Temperature,
             MaxTokens = request.MaxCompletionTokens ?? request.MaxTokens ?? settings.MaxTokens,
-            TopP = request.TopP ?? 0.95,
-            // LEAD: connect when CompletionRequest.Stop is merged:  Stop = stop,
-            EnableThinking = request.ChatTemplateKwargs?.EnableThinking ?? settings.EnableThinking
+            TopP = request.TopP ?? sampling?.TopP,
+            TopK = sampling?.TopK,
+            MinP = sampling?.MinP,
+            Stop = stop,
+            EnableThinking = thinking
         };
 
         var apiKeyId = Guid.TryParse(User.FindFirstValue("api_key_id"), out var keyId) ? keyId : (Guid?)null;

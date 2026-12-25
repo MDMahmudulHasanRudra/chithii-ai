@@ -48,7 +48,7 @@ public class ChatStreamTests
         var answer = await RelayAsync(() => FakeLlama.Stream(() => throw new IOException("reset"), FakeLlama.Text("Half")));
 
         Assert.Equal("Half", answer.Text);
-        Assert.StartsWith("The model server stopped responding", answer.Error);
+        Assert.StartsWith("The model stopped before", answer.Error);
         Assert.Equal(502, answer.StatusCode);
     }
 

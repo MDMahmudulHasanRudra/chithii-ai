@@ -181,7 +181,7 @@ public sealed class LlamaClient(HttpClient http)
             {
                 // Without a finish reason this is half an answer, which must not pass for a whole one.
                 if (!finished)
-                    throw new LlamaException(502, "The model stopped before it finished the answer.");
+                    throw new LlamaException(LlamaException.Interrupted, "The model stopped before it finished the answer.");
                 yield break;
             }
 
@@ -327,22 +327,29 @@ public sealed class LlamaClient(HttpClient http)
 }
 
 public sealed class LlamaException(int statusCode, string body)
-    : Exception($"llama.cpp returned {statusCode}: {Truncate(MessageOf(body))}")
+    : Exception($"llama.cpp returned {statusCode}: {ServerMessage(body) ?? Truncate(body)}")
 {
+    /// <summary>Used when llama-server stops in the middle of an answer.</summary>
+    public const int Interrupted = 502;
+
     public int StatusCode { get; } = statusCode;
+
+    /// <summary>The message llama-server gave, or null when it sent something else, such as cut-off JSON.</summary>
+    public string? Detail { get; } = ServerMessage(body);
 
     private static string Truncate(string value) => value.Length <= 500 ? value : value[..500];
 
     /// <summary>llama-server answers {"error":{"message":"..."}}; people should see only the message.</summary>
-    private static string MessageOf(string body)
+    private static string? ServerMessage(string body)
     {
         try
         {
-            return JsonNode.Parse(body)?["error"]?["message"]?.GetValue<string>() ?? body;
+            var message = JsonNode.Parse(body)?["error"]?["message"]?.GetValue<string>();
+            return string.IsNullOrWhiteSpace(message) ? null : Truncate(message);
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException)
         {
-            return body;
+            return null;
         }
     }
 }

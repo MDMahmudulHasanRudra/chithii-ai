@@ -35,7 +35,8 @@ public sealed record AppSettings(
         Temperature: 0.7,
         MaxTokens: 1024,
         EnableThinking: false,
-        SystemPrompt: "You are Rudra AI, a helpful assistant.",
+        SystemPrompt: "You are Rudra AI, a helpful assistant. Answer directly and correctly. " +
+            "Keep answers short unless the user asks for detail. If you are not sure, say so.",
         ResponseLanguage: EnglishFirst);
 }
 
