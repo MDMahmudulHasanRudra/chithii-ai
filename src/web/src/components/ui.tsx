@@ -4,17 +4,18 @@ import type { ReactNode } from "react";
 
 export const btn = {
   primary:
-    "inline-flex items-center justify-center gap-2 rounded-lg bg-accent px-3.5 py-2 text-[13px] font-semibold text-accent-ink transition-colors duration-150 hover:bg-accent-strong disabled:cursor-not-allowed disabled:opacity-40",
+    "inline-flex items-center justify-center gap-2 rounded-lg bg-accent px-3.5 py-2 text-[13px] font-semibold text-accent-ink transition-colors duration-150 hover:bg-accent-strong disabled:cursor-not-allowed disabled:opacity-40 pointer-coarse:min-h-10",
   ghost:
-    "inline-flex items-center justify-center gap-2 rounded-lg border border-line bg-raised/50 px-3.5 py-2 text-[13px] font-medium text-muted transition-colors duration-150 hover:border-line-strong hover:bg-raised hover:text-fg disabled:cursor-not-allowed disabled:opacity-40",
+    "inline-flex items-center justify-center gap-2 rounded-lg border border-line bg-raised/50 px-3.5 py-2 text-[13px] font-medium text-muted transition-colors duration-150 hover:border-line-strong hover:bg-raised hover:text-fg disabled:cursor-not-allowed disabled:opacity-40 pointer-coarse:min-h-10",
   subtle:
-    "inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1 text-[12px] font-medium text-muted transition-colors duration-150 hover:bg-raised hover:text-fg disabled:opacity-40",
+    "inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1 text-[12px] font-medium text-muted transition-colors duration-150 hover:bg-raised hover:text-fg disabled:opacity-40 pointer-coarse:min-h-10",
   danger:
-    "inline-flex items-center justify-center gap-1.5 rounded-lg border border-danger/35 bg-danger/10 px-2.5 py-1.5 text-[12px] font-medium text-danger transition-colors duration-150 hover:bg-danger/20 disabled:opacity-40",
+    "inline-flex items-center justify-center gap-1.5 rounded-lg border border-danger/35 bg-danger/10 px-2.5 py-1.5 text-[12px] font-medium text-danger transition-colors duration-150 hover:border-danger/60 hover:bg-danger/15 disabled:opacity-40 pointer-coarse:min-h-10",
 } as const;
 
+// 16px on touch screens: iOS zooms the page into any smaller field.
 export const input =
-  "w-full rounded-lg border border-line bg-shell px-3 py-2 text-[13px] text-fg outline-none transition-colors duration-150 placeholder:text-muted/55 hover:border-line-strong focus:border-accent/70 focus:ring-2 focus:ring-accent/15 disabled:opacity-50";
+  "w-full rounded-lg border border-line bg-shell px-3 py-2 text-[13px] text-fg outline-none transition-colors duration-150 placeholder:text-muted/85 hover:border-line-strong focus:border-accent/70 focus:ring-2 focus:ring-accent/25 disabled:opacity-50 pointer-coarse:min-h-10 pointer-coarse:text-[16px]";
 
 export const th =
   "border-b border-line px-3 py-2 text-left text-[10.5px] font-semibold uppercase tracking-[0.12em] text-muted first:pl-4 last:pr-4";
@@ -142,6 +143,8 @@ const paths = {
     </>
   ),
   chevron: <path d="m9 6 6 6-6 6" />,
+  down: <path d="M12 4.5v15M5.5 13l6.5 6.5 6.5-6.5" />,
+  menu: <path d="M4 6.5h16M4 12h16M4 17.5h10" />,
 } as const;
 
 export type IconName = keyof typeof paths;
@@ -181,7 +184,7 @@ export function PageHeader({
     <header className="flex flex-wrap items-end justify-between gap-x-4 gap-y-3">
       <div className="min-w-0">
         {eyebrow && (
-          <p className="mb-1 font-mono text-[10.5px] uppercase tracking-[0.18em] text-accent/80">
+          <p className="mb-1 font-mono text-[10.5px] uppercase tracking-[0.18em] text-accent">
             {eyebrow}
           </p>
         )}
@@ -313,7 +316,7 @@ export function Empty({ title, hint }: { title: string; hint?: string }) {
   return (
     <div className="rounded-lg border border-dashed border-line px-6 py-10 text-center">
       <p className="text-[13px] text-muted">{title}</p>
-      {hint && <p className="mt-1 text-[11.5px] text-muted/65">{hint}</p>}
+      {hint && <p className="mt-1 text-[11.5px] text-muted">{hint}</p>}
     </div>
   );
 }
@@ -321,7 +324,10 @@ export function Empty({ title, hint }: { title: string; hint?: string }) {
 export function ErrorNote({ message }: { message: string | null }) {
   if (!message) return null;
   return (
-    <p className="flex items-start gap-2 rounded-lg border border-danger/35 bg-danger/10 px-3 py-2 text-[12px] text-danger">
+    <p
+      role="alert"
+      className="flex items-start gap-2 rounded-lg border border-danger/35 bg-danger/10 px-3 py-2 text-[12px] text-danger"
+    >
       <Icon name="warning" className="mt-px h-3.5 w-3.5 shrink-0" />
       <span className="min-w-0 break-words">{message}</span>
     </p>
@@ -331,7 +337,10 @@ export function ErrorNote({ message }: { message: string | null }) {
 export function Notice({ message }: { message: string | null }) {
   if (!message) return null;
   return (
-    <p className="flex items-start gap-2 rounded-lg border border-accent/30 bg-accent/[0.08] px-3 py-2 text-[12px] text-accent">
+    <p
+      role="status"
+      className="flex items-start gap-2 rounded-lg border border-accent/30 bg-accent/[0.08] px-3 py-2 text-[12px] text-accent"
+    >
       <Icon name="check" className="mt-px h-3.5 w-3.5 shrink-0" />
       <span className="min-w-0 break-words">{message}</span>
     </p>
@@ -351,7 +360,7 @@ export function Field({
     <label className="block">
       <span className="mb-1.5 block text-[11.5px] font-medium text-muted">{label}</span>
       {children}
-      {hint && <span className="mt-1 block text-[11px] text-muted/65">{hint}</span>}
+      {hint && <span className="mt-1 block text-[11px] text-muted">{hint}</span>}
     </label>
   );
 }

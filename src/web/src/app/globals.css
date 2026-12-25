@@ -1,10 +1,15 @@
 @import "tailwindcss";
 
+/* Hide-until-hover is only for devices that can hover; touch screens always see the control. */
+@custom-variant can-hover (@media (hover: hover) and (pointer: fine));
+
 /* ---------------------------------------------------------------------------
    Rudra AI design tokens — Dark OLED, "code dark / run green".
    Base #0F172A · card #1B2336 · accent #22C55E · muted #94A3B8.
    Interpolated steps keep the surfaces distinguishable without hairlines
    disappearing on cheap panels.
+   Small text: use `muted` as it is. Below about 80% opacity it fails WCAG AA
+   (4.5:1) on `card`.
 --------------------------------------------------------------------------- */
 @theme {
   --color-base: #0f172a;
@@ -18,7 +23,7 @@
   --color-accent: #22c55e;
   --color-accent-strong: #4ade80;
   --color-accent-ink: #04240f;
-  --color-danger: #ef4444;
+  --color-danger: #fb8585;
   --color-warn: #f59e0b;
 
   --font-sans: var(--font-plex), ui-sans-serif, system-ui, -apple-system, sans-serif;
@@ -135,6 +140,172 @@
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+}
+
+/* Rendered Markdown in chat answers. */
+@layer components {
+  .md {
+    overflow-wrap: anywhere;
+  }
+
+  /* Each block picks its own direction, so mixed-language answers read correctly. */
+  .md :is(p, li, h2, h3, h4, h5, h6, th, td, blockquote) {
+    unicode-bidi: plaintext;
+    text-align: start;
+  }
+
+  .md > * + * {
+    margin-top: 0.7em;
+  }
+
+  .md :is(h2, h3, h4, h5, h6) {
+    font-weight: 600;
+    line-height: 1.35;
+    text-wrap: balance;
+  }
+
+  .md > * + :is(h2, h3, h4, h5, h6) {
+    margin-top: 1.25em;
+  }
+
+  .md h2 {
+    font-size: 1.25em;
+  }
+
+  .md h3 {
+    font-size: 1.12em;
+  }
+
+  .md :is(ul, ol) {
+    padding-inline-start: 1.5em;
+  }
+
+  .md ul {
+    list-style: disc;
+  }
+
+  .md ol {
+    list-style: decimal;
+  }
+
+  .md li + li,
+  .md li > :is(ul, ol, p + p, .md-code) {
+    margin-top: 0.3em;
+  }
+
+  .md li::marker {
+    color: var(--color-muted);
+  }
+
+  .md li:has(> input[type="checkbox"]) {
+    list-style: none;
+    margin-inline-start: -1.3em;
+  }
+
+  .md input[type="checkbox"] {
+    accent-color: var(--color-accent);
+    margin-inline-end: 0.45em;
+    vertical-align: -0.1em;
+  }
+
+  .md a {
+    color: var(--color-accent-strong);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    text-decoration-thickness: 1px;
+  }
+
+  .md blockquote {
+    border-inline-start: 1px solid var(--color-line-strong);
+    padding-inline-start: 0.9em;
+    color: var(--color-muted);
+  }
+
+  .md blockquote > * + * {
+    margin-top: 0.5em;
+  }
+
+  .md hr {
+    border: 0;
+    border-top: 1px solid var(--color-line);
+    margin-block: 1.1em;
+  }
+
+  .md :not(pre) > code {
+    border-radius: 4px;
+    background: var(--color-raised);
+    padding: 0.12em 0.35em;
+    font-family: var(--font-mono);
+    font-size: 0.88em;
+  }
+
+  .md-table {
+    overflow-x: auto;
+    border: 1px solid var(--color-line);
+    border-radius: 0.5rem;
+  }
+
+  .md-table table {
+    min-width: 100%;
+    font-size: 0.93em;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .md-table :is(th, td) {
+    min-width: 5rem;
+    padding: 0.45em 0.8em;
+    overflow-wrap: normal;
+    vertical-align: top;
+  }
+
+  .md-table th {
+    background: var(--color-raised);
+    font-weight: 600;
+  }
+
+  .md-table td {
+    border-top: 1px solid var(--color-line);
+  }
+
+  /* Text cursor at the end of the answer that is being written. */
+  .md[data-live="true"] > :is(p, h2, h3, h4, h5, h6):last-child::after,
+  .md[data-live="true"] > :is(ul, ol):last-child > li:last-child:not(:has(> :is(ul, ol, p)))::after,
+  .md[data-live="true"] > :is(ul, ol):last-child > li:last-child > p:last-child::after {
+    content: "";
+    display: inline-block;
+    width: 2px;
+    height: 0.95em;
+    margin-inline-start: 2px;
+    vertical-align: -0.12em;
+    background: var(--color-accent);
+    animation: rudra-pulse 2s ease-in-out infinite;
+  }
+}
+
+/* Conversation list on phones: a <dialog> pinned to the left edge. */
+@layer components {
+  .drawer {
+    margin: 0;
+    width: min(20rem, 86vw);
+    max-width: none;
+    height: 100dvh;
+    max-height: none;
+    border-right: 1px solid var(--color-line);
+    background: var(--color-card);
+    color: var(--color-fg);
+    animation: rudra-drawer 0.2s cubic-bezier(0.2, 0.7, 0.3, 1);
+  }
+
+  .drawer::backdrop {
+    background: rgb(4 8 18 / 0.68);
+  }
+}
+
+@keyframes rudra-drawer {
+  from {
+    transform: translateX(-1.5rem);
+    opacity: 0;
   }
 }
 
