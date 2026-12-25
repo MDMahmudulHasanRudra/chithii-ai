@@ -31,7 +31,7 @@ ENV PATH="/opt/llama:${PATH}" \
 WORKDIR /app
 COPY --from=build /app ./
 
-RUN mkdir -p /models /app/logs /workspace
+RUN mkdir -p /models /workspace /var/lib/rudraai/keys
 
 EXPOSE 8080
 

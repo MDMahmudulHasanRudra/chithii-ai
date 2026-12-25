@@ -27,6 +27,17 @@ services:
       context: ./src/RudraAI.Api
     container_name: rudraai-backend
     restart: unless-stopped
+    # Time to stop open streams and unload the model before Docker kills the container.
+    stop_grace_period: 30s
+    # Runs as root on purpose: /models and /workspace are folders of the host, and on Linux another
+    # user often cannot write to them. It keeps only the rights needed to use files of any owner.
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_OVERRIDE
+      - FOWNER
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       postgres:
         condition: service_healthy
@@ -39,9 +50,15 @@ services:
       Inference__AutoLoad: "true"
       Workspace__Root: /workspace
       Workspace__DisplayRoot: ${WORKSPACE_HOST_PATH:-./workspace}
+      Auth__SecureCookie: ${Auth__SecureCookie:-false}
+      Admin__InitialPassword: ${Admin__InitialPassword:-}
+      Proxy__TrustForwardedHeaders: ${Proxy__TrustForwardedHeaders:-false}
+      Cors__Origins: ${Cors__Origins:-http://localhost:3000}
+      DataProtection__KeysDirectory: /var/lib/rudraai/keys
     volumes:
+      # Keys that protect the sign-in cookies; without them every rebuild signs everybody out.
+      - backend-keys:/var/lib/rudraai/keys
       - ./models:/models
-      - ./logs:/app/logs
       - ${WORKSPACE_HOST_PATH:-./workspace}:/workspace
     ports:
       # Loopback only: the backend is reached through the frontend proxy, or directly for API clients.
@@ -56,18 +73,23 @@ services:
         BACKEND_INTERNAL_URL: http://backend:8080
     container_name: rudraai-web
     restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       backend:
-        condition: service_started
+        condition: service_healthy
     environment:
       BACKEND_INTERNAL_URL: http://backend:8080
     ports:
-      - "3000:3000"
+      - "${FRONTEND_PORT:-3000}:3000"
     networks:
       - rudra
 
 volumes:
   postgres-data:
+  backend-keys:
 
 networks:
   rudra:
