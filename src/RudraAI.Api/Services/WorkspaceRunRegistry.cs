@@ -1,138 +1,173 @@
-using System.Collections.Concurrent;
+using System.Text.Json.Serialization;
 using System.Threading.Channels;
 
 namespace RudraAI.Api.Services;
 
-public sealed record WorkspaceEvent(string Type, object? Payload = null, string? Text = null);
+/// <param name="StepIndex">Index of the saved step this event carries, so a new listener can skip steps it already has.</param>
+public sealed record WorkspaceEvent(
+    string Type,
+    object? Payload = null,
+    string? Text = null,
+    [property: JsonIgnore] int? StepIndex = null);
 
 /// <summary>
-/// In-memory hub for live workspace runs: subscribers, cancellation, plan approval,
-/// and a small replay buffer. Persisted steps live in the database; this only carries
-/// the live signal so a run can continue while the browser is away.
+/// In-memory hub for live workspace runs: subscribers, cancellation and plan approval.
+/// Persisted steps live in the database; this only carries the live signal so a run can
+/// continue while the browser is away. A run is kept only while it executes or is watched.
 /// </summary>
 public sealed class WorkspaceRunRegistry
 {
+    // A browser that falls this far behind misses live text, but never steps or the end of the run.
+    private const int MaxWaitingEvents = 1_000;
+
     private sealed class RunState
     {
-        public readonly object Gate = new();
         public CancellationTokenSource? Cancellation;
-        public TaskCompletionSource<bool> PlanApproval = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool Cancelled;
+        public TaskCompletionSource<string> PlanApproval = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly List<Channel<WorkspaceEvent>> Subscribers = [];
-        public readonly Queue<WorkspaceEvent> Recent = new();
-        public bool Terminal;
     }
 
-    private readonly ConcurrentDictionary<Guid, RunState> _runs = new();
+    private readonly Lock _gate = new();
+    private readonly Dictionary<Guid, RunState> _runs = [];
 
-    private RunState State(Guid runId) => _runs.GetOrAdd(runId, _ => new RunState());
+    /// <summary>Runs held in memory.</summary>
+    internal int Count
+    {
+        get { lock (_gate) return _runs.Count; }
+    }
 
     public CancellationToken Begin(Guid runId, CancellationToken applicationStopping)
     {
-        var state = State(runId);
-        lock (state.Gate)
+        lock (_gate)
         {
-            state.Terminal = false;
-            state.PlanApproval = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            state.Cancellation?.Dispose();
+            var state = GetOrAdd(runId);
             state.Cancellation = CancellationTokenSource.CreateLinkedTokenSource(applicationStopping);
             return state.Cancellation.Token;
         }
     }
 
-    public void Cancel(Guid runId)
+    /// <summary>Stops an executing run. Returns false when it is not executing, so the caller has to end it.</summary>
+    public bool Cancel(Guid runId)
     {
-        var state = State(runId);
-        lock (state.Gate)
+        CancellationTokenSource cancellation;
+        lock (_gate)
         {
-            state.PlanApproval.TrySetResult(false);
-            state.Cancellation?.Cancel();
+            if (!_runs.TryGetValue(runId, out var state) || state.Cancellation is null)
+                return false;
+            state.Cancelled = true;
+            cancellation = state.Cancellation;
+        }
+
+        try
+        {
+            // Outside the lock: this can run code of the agent, which publishes events.
+            cancellation.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // The run ended at this moment.
+        }
+        return true;
+    }
+
+    /// <summary>True when the user stopped the run, as opposed to the API shutting down.</summary>
+    public bool IsCancelled(Guid runId)
+    {
+        lock (_gate)
+            return _runs.TryGetValue(runId, out var state) && state.Cancelled;
+    }
+
+    /// <summary>Approves the plan as it is saved now. Approving twice changes nothing. False when the run is not executing.</summary>
+    public bool ApprovePlan(Guid runId, string planJson)
+    {
+        lock (_gate)
+        {
+            if (!_runs.TryGetValue(runId, out var state) || state.Cancellation is null)
+                return false;
+            state.PlanApproval.TrySetResult(planJson);
+            return true;
         }
     }
 
-    public void ApprovePlan(Guid runId)
+    /// <summary>Returns the approved plan, or null when the approval window closes. Throws when the run is cancelled.</summary>
+    public async Task<string?> WaitForPlanApprovalAsync(Guid runId, TimeSpan timeout, CancellationToken ct)
     {
-        var state = State(runId);
-        lock (state.Gate)
+        Task<string> approval;
+        lock (_gate)
+            approval = GetOrAdd(runId).PlanApproval.Task;
+
+        try
         {
-            state.PlanApproval.TrySetResult(true);
+            return await approval.WaitAsync(timeout, ct);
         }
-    }
-
-    /// <summary>Returns false when the approval window closes or the run is cancelled.</summary>
-    public async Task<bool> WaitForPlanApprovalAsync(Guid runId, TimeSpan timeout, CancellationToken ct)
-    {
-        var state = State(runId);
-        var approval = state.PlanApproval.Task;
-        var timeoutTask = Task.Delay(timeout, ct);
-        var winner = await Task.WhenAny(approval, timeoutTask);
-        if (winner == approval)
-            return await approval;
-
-        ct.ThrowIfCancellationRequested();
-        return false;
+        catch (TimeoutException)
+        {
+            return null;
+        }
     }
 
     public void Publish(Guid runId, WorkspaceEvent ev)
     {
-        var state = State(runId);
-        lock (state.Gate)
+        lock (_gate)
         {
-            state.Recent.Enqueue(ev);
-            while (state.Recent.Count > 300)
-                state.Recent.Dequeue();
+            if (!_runs.TryGetValue(runId, out var state))
+                return;
 
-            for (var i = state.Subscribers.Count - 1; i >= 0; i--)
+            foreach (var subscriber in state.Subscribers)
             {
-                if (!state.Subscribers[i].Writer.TryWrite(ev))
-                {
-                    state.Subscribers[i].Writer.TryComplete();
-                    state.Subscribers.RemoveAt(i);
-                }
+                if (ev.Type != "delta" || subscriber.Reader.Count < MaxWaitingEvents)
+                    subscriber.Writer.TryWrite(ev);
             }
         }
     }
 
     public (ChannelReader<WorkspaceEvent> Reader, IDisposable Subscription) Subscribe(Guid runId)
     {
-        var channel = Channel.CreateBounded<WorkspaceEvent>(new BoundedChannelOptions(1_000)
+        var channel = Channel.CreateUnbounded<WorkspaceEvent>();
+        lock (_gate)
         {
-            FullMode = BoundedChannelFullMode.DropOldest,
-            SingleReader = true,
-            SingleWriter = false
-        });
-
-        var state = State(runId);
-        lock (state.Gate)
-        {
+            var state = GetOrAdd(runId);
             state.Subscribers.Add(channel);
+            return (channel.Reader, new Subscription(this, runId, state, channel));
         }
-
-        return (channel.Reader, new Subscription(state, channel));
     }
 
+    /// <summary>Ends the live streams of a run and forgets it. Subscribers still get the events already sent.</summary>
     public void Complete(Guid runId)
     {
-        var state = State(runId);
-        lock (state.Gate)
+        lock (_gate)
         {
-            state.Terminal = true;
+            if (!_runs.Remove(runId, out var state))
+                return;
+
             foreach (var subscriber in state.Subscribers)
                 subscriber.Writer.TryComplete();
-            state.Subscribers.Clear();
             state.Cancellation?.Dispose();
-            state.Cancellation = null;
         }
     }
 
-    public bool IsTerminal(Guid runId)
-        => _runs.TryGetValue(runId, out var state) && state.Terminal;
-
-    private sealed class Subscription(RunState state, Channel<WorkspaceEvent> channel) : IDisposable
+    private RunState GetOrAdd(Guid runId)
     {
-        public void Dispose()
+        if (!_runs.TryGetValue(runId, out var state))
+            _runs[runId] = state = new RunState();
+        return state;
+    }
+
+    private void Unsubscribe(Guid runId, RunState state, Channel<WorkspaceEvent> channel)
+    {
+        lock (_gate)
         {
-            lock (state.Gate)
-                state.Subscribers.Remove(channel);
+            state.Subscribers.Remove(channel);
+            if (state.Subscribers.Count == 0 && state.Cancellation is null
+                && _runs.TryGetValue(runId, out var current) && current == state)
+                _runs.Remove(runId);
         }
+    }
+
+    private sealed class Subscription(
+        WorkspaceRunRegistry registry, Guid runId, RunState state, Channel<WorkspaceEvent> channel) : IDisposable
+    {
+        public void Dispose() => registry.Unsubscribe(runId, state, channel);
     }
 }

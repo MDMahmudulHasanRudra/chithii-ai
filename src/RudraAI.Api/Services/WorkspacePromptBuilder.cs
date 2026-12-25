@@ -24,9 +24,11 @@ public sealed class WorkspacePromptBuilder
         builder.AppendLine("- All paths are relative to the PROJECT. Never use absolute paths, drive letters or '..'.");
         builder.AppendLine("- Reply with EXACTLY ONE action and nothing else. No preamble, no explanation, no Markdown fences.");
         builder.AppendLine("- Write complete, runnable files. Never use placeholders such as 'rest of the code here'.");
+        builder.AppendLine("- READ a file before you change it. Then WRITE it again with all of its content, not only the changed lines.");
         builder.AppendLine("- Prefer small files. If a file is long, write it in parts with WRITE then APPEND.");
         builder.AppendLine("- Use forward slashes in paths.");
-        builder.AppendLine("- Never touch .git, node_modules, build output, .env, key files or .rudra.");
+        builder.AppendLine("- These names are protected and always refused: .git, node_modules, build, dist, bin, obj, vendor, .next, .env, key files.");
+        builder.AppendLine("- If the request is a question, answer it in the SUMMARY of DONE.");
         builder.AppendLine();
         builder.AppendLine("ACTIONS");
         builder.AppendLine("LIST a folder:");
@@ -97,29 +99,36 @@ public sealed class WorkspacePromptBuilder
         return builder.ToString();
     }
 
+    /// <param name="unfinishedFile">File whose first part is kept while the model writes the rest.</param>
+    /// <param name="correction">What was wrong with the last reply. The observation stays, because the model still needs it.</param>
     public string TurnPrompt(
         string tree,
         IReadOnlyList<WorkspacePlanItem>? plan,
         IReadOnlySet<string> completed,
         IEnumerable<string> recent,
         string observation,
-        string? nextFile = null)
+        string? nextFile = null,
+        string? unfinishedFile = null,
+        string? correction = null)
     {
         var builder = new StringBuilder();
-        builder.AppendLine("PROJECT TREE (paths are relative to the project):");
+        builder.AppendLine("PROJECT FILES (paths are relative to the project):");
         builder.AppendLine(string.IsNullOrEmpty(tree) ? "(empty project)" : tree.TrimEnd());
         builder.AppendLine();
 
         if (plan is { Count: > 0 })
         {
-            builder.AppendLine("PLAN:");
-            foreach (var item in plan)
-                builder.AppendLine($"{(completed.Contains(Normalize(item.Path)) ? "[x]" : "[ ]")} {item.Path}" +
-                                   (string.IsNullOrWhiteSpace(item.Purpose) ? "" : $" — {item.Purpose}"));
+            builder.Append(PlanText(plan, completed));
             builder.AppendLine();
         }
 
-        if (!string.IsNullOrWhiteSpace(nextFile))
+        if (unfinishedFile is not null)
+        {
+            builder.AppendLine($"UNFINISHED FILE: {unfinishedFile}");
+            builder.AppendLine($"Send the rest of {unfinishedFile} now with ACTION: APPEND.");
+            builder.AppendLine();
+        }
+        else if (!string.IsNullOrWhiteSpace(nextFile))
         {
             builder.AppendLine($"NEXT FILE: {nextFile}");
             builder.AppendLine($"Write {nextFile} now with ACTION: WRITE. Do not send PLAN again.");
@@ -137,14 +146,35 @@ public sealed class WorkspacePromptBuilder
         {
             builder.AppendLine("RECENT:");
             foreach (var line in recentList)
-                builder.AppendLine($"- {Truncate(line, 400)}");
+                builder.AppendLine($"- {line}");
             builder.AppendLine();
         }
 
         builder.AppendLine("OBSERVATION:");
-        builder.AppendLine(Truncate(observation, 3_000));
+        builder.AppendLine(observation);
         builder.AppendLine();
+
+        if (correction is not null)
+        {
+            builder.AppendLine(correction);
+            builder.AppendLine();
+        }
+        else if (plan is not { Count: > 0 } && unfinishedFile is null)
+        {
+            builder.AppendLine("When the whole request is done, reply with ACTION: DONE and a SUMMARY line.");
+            builder.AppendLine();
+        }
+
         builder.Append("NEXT ACTION:");
+        return builder.ToString();
+    }
+
+    public static string PlanText(IReadOnlyList<WorkspacePlanItem> plan, IReadOnlySet<string> completed)
+    {
+        var builder = new StringBuilder("PLAN:\n");
+        foreach (var item in plan)
+            builder.AppendLine($"{(completed.Contains(Normalize(item.Path)) ? "[x]" : "[ ]")} {item.Path}" +
+                               (string.IsNullOrWhiteSpace(item.Purpose) ? "" : $" — {item.Purpose}"));
         return builder.ToString();
     }
 
@@ -164,10 +194,37 @@ public sealed class WorkspacePromptBuilder
     public string CorrectionPrompt(string error)
         => $"""
             Your previous reply could not be used: {error}
-
-            Reply again with exactly one valid action and nothing else.
-            Use ACTION: WRITE with PATH, CONTENT, and a final line containing only <<<END>>>.
+            Reply again with exactly one action and nothing else. The first line must be ACTION: and its name.
             """;
+
+    /// <summary>Asks for the rest of a file that did not fit in one reply.</summary>
+    public string ContinuePrompt(string path, string kept)
+    {
+        var lines = kept.TrimEnd('\n').Split('\n');
+        return $"""
+            {path} did not fit in one reply. Its first {lines.Length} lines are kept, but the file is not finished or saved yet.
+            They end with:
+            {string.Join('\n', lines[^Math.Min(12, lines.Length)..])}
+
+            Send only the lines that come after these, with ACTION: APPEND, PATH: {path}, CONTENT: and a final {WorkspaceActionParser.EndMarker} line.
+            """;
+    }
+
+    /// <summary>
+    /// Rough token count on the safe side: code has more than three bytes per token, and scripts such as Bangla
+    /// use three bytes for each character.
+    /// </summary>
+    public static int EstimateTokens(string text) => Encoding.UTF8.GetByteCount(text) / 3 + 1;
+
+    /// <summary>
+    /// How many bytes of a file can be shown so that the model still has room to write the whole file back.
+    /// </summary>
+    public static int FileBudget(int contextSize, string systemPrompt, string planText)
+    {
+        // 1,000 tokens hold the file list, the recent actions and the fixed text of a turn.
+        var free = contextSize - EstimateTokens(systemPrompt) - EstimateTokens(planText) - 1_000;
+        return Math.Clamp(free * 4 / 9 * 3, 1_500, 24_000);
+    }
 
     public static string Normalize(string path)
     {
@@ -176,7 +233,4 @@ public sealed class WorkspacePromptBuilder
             normalized = normalized[2..];
         return normalized.ToLowerInvariant();
     }
-
-    private static string Truncate(string value, int limit)
-        => value.Length <= limit ? value : value[..limit] + "…";
 }

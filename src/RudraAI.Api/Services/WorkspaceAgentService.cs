@@ -8,613 +8,733 @@ using RudraAI.Api.Options;
 
 namespace RudraAI.Api.Services;
 
+/// <param name="Stop">Set when the run cannot go on; the text is the reason for the user.</param>
 public sealed record WorkspaceActionResult(
     string Observation,
-    WorkspaceChangeInfo? Change,
-    string? FilePath,
-    bool NoOp = false);
+    WorkspaceChangeInfo? Change = null,
+    string? FilePath = null,
+    bool NoOp = false,
+    string? Stop = null);
 
-/// <summary>
-/// Executes one workspace run: asks the model for tagged actions, validates and applies
-/// them through <see cref="WorkspaceFileService"/>, and feeds observations back until DONE.
-/// </summary>
+/// <summary>Connects <see cref="WorkspaceAgentLoop"/> to the database, the settings and the loaded model.</summary>
 public sealed class WorkspaceAgentService(
     RudraDbContext db,
     WorkspaceFileService files,
     WorkspacePromptBuilder prompts,
     LlamaClient llama,
     LlamaServerManager manager,
+    SettingsService settings,
     WorkspaceRunRegistry registry,
     IOptions<WorkspaceOptions> options,
     ILogger<WorkspaceAgentService> logger)
 {
-    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
-    private readonly WorkspaceOptions _options = options.Value;
-
     public async Task RunAsync(Guid runId, CancellationToken ct)
     {
         var run = await db.WorkspaceRuns.FirstOrDefaultAsync(r => r.Id == runId, ct);
-        if (run is null)
+        if (run is null || run.Status != WorkspaceRunStatus.Queued)
             return;
 
-        if (run.Status is WorkspaceRunStatus.Cancelled or WorkspaceRunStatus.Completed or WorkspaceRunStatus.Failed)
-            return;
+        await new WorkspaceAgentLoop(run, files, prompts, llama, registry, options.Value, logger, LoadedModelAsync, SaveAsync)
+            .RunAsync(ct);
+    }
 
-        var project = files.NormalizeProject(run.ProjectPath);
-        if (!string.Equals(project, run.ProjectPath, StringComparison.Ordinal))
+    /// <summary>Waits while a model loads. Asked before every turn, because the user can switch or stop it during a run.</summary>
+    private async Task<(string Slug, int ContextSize)> LoadedModelAsync(CancellationToken ct)
+    {
+        try
         {
-            run.ProjectPath = project;
-            await db.SaveChangesAsync(ct);
+            await manager.WaitUntilReadyAsync(ct);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new WorkspaceException(409, ex.Message);
         }
 
-        var stepIndex = await db.WorkspaceSteps
-            .Where(s => s.RunId == runId)
-            .Select(s => (int?)s.Index)
-            .MaxAsync(ct) ?? -1;
-        stepIndex++;
+        var slug = manager.Status.ModelSlug
+            ?? throw new WorkspaceException(409, "No model is loaded. Open Models and load one first.");
+        return (slug, (await settings.GetAsync(ct)).ContextSize);
+    }
 
-        var recent = new Queue<string>();
-        var completed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var promptTokens = 0;
-        var completionTokens = 0;
-
-        async Task AddStepAsync(WorkspaceStepKind kind, string summary, string? path = null, string? detail = null)
-        {
-            var step = new WorkspaceStep
-            {
-                RunId = runId,
-                Index = stepIndex++,
-                Kind = kind,
-                Path = path,
-                Summary = Truncate(summary, 1_000),
-                Detail = detail is null ? null : Truncate(detail, 20_000)
-            };
-
+    private async Task SaveAsync(WorkspaceStep? step)
+    {
+        if (step is not null)
             db.WorkspaceSteps.Add(step);
-            await db.SaveChangesAsync(CancellationToken.None);
-
-            registry.Publish(runId, new WorkspaceEvent("step", new
-            {
-                id = step.Id,
-                index = step.Index,
-                kind = kind.ToString().ToLowerInvariant(),
-                path = step.Path,
-                summary = step.Summary,
-                detail = step.Detail,
-                createdAt = step.CreatedAt
-            }));
-        }
-
-        async Task SetStateAsync(WorkspaceRunStatus status, string? error = null, bool terminal = false)
-        {
-            run.Status = status;
-            run.Error = error;
-            run.PromptTokens = promptTokens;
-            run.CompletionTokens = completionTokens;
-            if (terminal)
-                run.CompletedAt = DateTimeOffset.UtcNow;
-            await db.SaveChangesAsync(CancellationToken.None);
-
-            registry.Publish(runId, new WorkspaceEvent("state", new
-            {
-                status = status.ToString(),
-                error,
-                promptTokens,
-                completionTokens
-            }));
-        }
 
         try
         {
-            run.StartedAt = DateTimeOffset.UtcNow;
-            await SetStateAsync(run.Mode == WorkspaceRunMode.Build
-                ? WorkspaceRunStatus.Planning
-                : WorkspaceRunStatus.Running);
-
-            var status = manager.Status;
-            if (!status.Running || status.ModelSlug is null)
-                throw new WorkspaceException(409, "No model is loaded. Open Models and load one first.");
-
-            await manager.WaitUntilReadyAsync(ct);
-            status = manager.Status;
-            run.ModelSlug = status.ModelSlug;
-
-            var systemPrompt = prompts.SystemPrompt(project, run.Mode, run.Prompt);
-            IReadOnlyList<WorkspacePlanItem>? plan = null;
-
-            if (run.Mode == WorkspaceRunMode.Build)
-            {
-                plan = await RequestPlanAsync(run, systemPrompt, project, ct);
-                run.PlanJson = JsonSerializer.Serialize(plan, Json);
-                await SetStateAsync(WorkspaceRunStatus.AwaitingPlanApproval);
-                await AddStepAsync(WorkspaceStepKind.Plan, $"Plan ready: {plan.Count} files", detail: run.PlanJson);
-
-                registry.Publish(runId, new WorkspaceEvent("plan", new { files = plan }));
-
-                var approved = await registry.WaitForPlanApprovalAsync(
-                    runId, TimeSpan.FromMinutes(_options.PlanApprovalMinutes), ct);
-
-                if (!approved)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    await AddStepAsync(WorkspaceStepKind.Note, "The plan was not approved in time.");
-                    await SetStateAsync(WorkspaceRunStatus.Cancelled, "Plan approval timed out.", terminal: true);
-                    registry.Publish(runId, new WorkspaceEvent("done", new { status = "Cancelled" }));
-                    return;
-                }
-
-                plan = LoadPlan(run);
-                await SetStateAsync(WorkspaceRunStatus.Running);
-                await AddStepAsync(WorkspaceStepKind.Note, "Plan approved. Building files one at a time.");
-            }
-
-            var observation = run.Mode == WorkspaceRunMode.Build
-                ? "Start with the first unchecked file in the plan. Write it completely."
-                : "Inspect the project if needed, then perform the requested change.";
-
-            var deadline = DateTimeOffset.UtcNow.AddMinutes(_options.MaxRunMinutes);
-            var parseFailures = 0;
-            var executed = 0;
-            var stalls = 0;
-            var doneNudges = 0;
-            string? lastSignature = null;
-            var repeats = 0;
-
-            while (executed < _options.MaxSteps && DateTimeOffset.UtcNow < deadline)
-            {
-                ct.ThrowIfCancellationRequested();
-
-                var tree = files.BuildTreeSnapshot(project, 3_000);
-                var nextFile = NextFile(plan, completed);
-                var turn = prompts.TurnPrompt(tree, plan, completed, recent, observation, nextFile);
-
-                var request = new CompletionRequest
-                {
-                    Model = run.ModelSlug!,
-                    Messages =
-                    [
-                        new ChatTurn("system", systemPrompt),
-                        new ChatTurn("user", turn)
-                    ],
-                    Temperature = _options.Temperature,
-                    MaxTokens = _options.MaxOutputTokens,
-                    TopP = _options.TopP,
-                    EnableThinking = false
-                };
-
-                var reply = new StringBuilder();
-                await foreach (var delta in llama.StreamAsync(request, ct))
-                {
-                    if (delta.Text is not null)
-                    {
-                        reply.Append(delta.Text);
-                        registry.Publish(runId, new WorkspaceEvent("delta", Text: delta.Text));
-                    }
-
-                    if (delta.PromptTokens is int pt)
-                        promptTokens = pt;
-                    if (delta.CompletionTokens is int ctTokens)
-                        completionTokens = ctTokens;
-                }
-
-                var parsed = WorkspaceActionParser.Parse(reply.ToString());
-                if (!parsed.Ok || parsed.Action is null)
-                {
-                    parseFailures++;
-                    await AddStepAsync(WorkspaceStepKind.Error, parsed.Error ?? "Unreadable model reply.");
-                    observation = "The previous reply could not be used: " + parsed.Error;
-                    recent.Enqueue(observation);
-                    Trim(recent);
-                    if (parseFailures >= 3)
-                        throw new WorkspaceException(502, "The model could not produce a valid action after three attempts.");
-                    continue;
-                }
-
-                parseFailures = 0;
-                var action = parsed.Action;
-
-                var signature = $"{action.Kind}|{action.Path}|{action.Query}|{action.Content}";
-                if (signature == lastSignature)
-                {
-                    repeats++;
-                }
-                else
-                {
-                    repeats = 0;
-                    lastSignature = signature;
-                }
-
-                if (repeats >= 3)
-                {
-                    await AddStepAsync(WorkspaceStepKind.Error, "The model repeated the same action without progress.");
-                    await SetStateAsync(
-                        WorkspaceRunStatus.Failed,
-                        "Stopped because the model repeated the same action. Send a more specific instruction to continue.",
-                        terminal: true);
-                    registry.Publish(runId, new WorkspaceEvent("done", new { status = "Failed" }));
-                    return;
-                }
-
-                // A small model often repeats PLAN after the plan was approved. Nudge it to the
-                // next file instead of executing a no-op, and abort if it never recovers.
-                if (action.Kind == WorkspaceActionKind.Plan && plan is { Count: > 0 })
-                {
-                    stalls++;
-                    observation = nextFile is null
-                        ? "The plan is already approved and every file exists. Reply with ACTION: DONE."
-                        : $"PLAN is already approved. Do not send PLAN again. Write {nextFile} now: " +
-                          $"ACTION: WRITE, PATH: {nextFile}, CONTENT:, then a final <<<END>>> line.";
-
-                    await AddStepAsync(WorkspaceStepKind.Error, "Ignored a repeated PLAN action.", detail: observation);
-                    recent.Enqueue(observation);
-                    Trim(recent);
-                    executed++;
-
-                    if (stalls >= 4)
-                        throw new WorkspaceException(502,
-                            $"The model kept planning instead of writing {nextFile ?? "the remaining files"}.");
-
-                    continue;
-                }
-
-                if (action.Kind == WorkspaceActionKind.Done)
-                {
-                    if (run.Mode == WorkspaceRunMode.Build && nextFile is not null && doneNudges < 2)
-                    {
-                        doneNudges++;
-                        observation = $"DONE is premature: the plan still lists {nextFile}. " +
-                                      $"Write it now with ACTION: WRITE, PATH: {nextFile}, CONTENT:, then <<<END>>>. " +
-                                      "Only reply DONE again if you intentionally skipped that file.";
-                        await AddStepAsync(WorkspaceStepKind.Error, $"DONE ignored: {nextFile} is still planned.", detail: observation);
-                        recent.Enqueue(observation);
-                        Trim(recent);
-                        executed++;
-                        continue;
-                    }
-
-                    await AddStepAsync(WorkspaceStepKind.Note, action.Summary ?? "Run complete");
-                    await SetStateAsync(WorkspaceRunStatus.Completed, terminal: true);
-                    registry.Publish(runId, new WorkspaceEvent("done", new { status = "Completed" }));
-                    return;
-                }
-
-                await AddStepAsync(
-                    WorkspaceStepKind.Action,
-                    DescribeAction(action),
-                    action.Path,
-                    action.Kind is WorkspaceActionKind.Write or WorkspaceActionKind.Append ? null : parsed.Raw);
-
-                try
-                {
-                    var result = await ExecuteAsync(run, action, project, ct);
-                    observation = result.Observation;
-
-                    if (result.NoOp)
-                    {
-                        stalls++;
-                        await AddStepAsync(WorkspaceStepKind.Observation, observation);
-                        recent.Enqueue(observation);
-                        Trim(recent);
-                        executed++;
-
-                        if (stalls >= 2)
-                        {
-                            await AddStepAsync(WorkspaceStepKind.Note, "Stopped: the model kept rewriting the same content.");
-                            await SetStateAsync(WorkspaceRunStatus.Completed, terminal: true);
-                            registry.Publish(runId, new WorkspaceEvent("done", new { status = "Completed" }));
-                            return;
-                        }
-
-                        continue;
-                    }
-
-                    if (result.Change is not null)
-                    {
-                        stalls = 0;
-                        await AddStepAsync(
-                            WorkspaceStepKind.File,
-                            files.BuildChangeSummary(result.Change),
-                            result.FilePath,
-                            JsonSerializer.Serialize(result.Change, Json));
-
-                        registry.Publish(runId, new WorkspaceEvent("file", new
-                        {
-                            path = result.FilePath,
-                            change = result.Change
-                        }));
-                    }
-
-                    if (result.FilePath is not null &&
-                        action.Kind is WorkspaceActionKind.Write or WorkspaceActionKind.Append or WorkspaceActionKind.Move)
-                    {
-                        completed.Add(WorkspacePromptBuilder.Normalize(result.FilePath));
-                    }
-
-                    await AddStepAsync(WorkspaceStepKind.Observation, observation);
-                }
-                catch (WorkspaceException ex)
-                {
-                    observation = "ERROR: " + ex.Message;
-                    await AddStepAsync(WorkspaceStepKind.Error, observation, action.Path);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    observation = "ERROR: " + ex.Message;
-                    await AddStepAsync(WorkspaceStepKind.Error, observation, action.Path);
-                }
-
-                recent.Enqueue(observation);
-                Trim(recent);
-                executed++;
-
-                if (plan is { Count: > 0 } && plan.All(item =>
-                        completed.Contains(WorkspacePromptBuilder.Normalize(item.Path))))
-                {
-                    await AddStepAsync(WorkspaceStepKind.Note, "All planned files have been created.");
-                    await SetStateAsync(WorkspaceRunStatus.Completed, terminal: true);
-                    registry.Publish(runId, new WorkspaceEvent("done", new { status = "Completed" }));
-                    return;
-                }
-            }
-
-            const string limitError = "Stopped after reaching the run limit. Send another message to continue.";
-            await SetStateAsync(WorkspaceRunStatus.Failed, limitError, terminal: true);
-            registry.Publish(runId, new WorkspaceEvent("done", new { status = "Failed", error = limitError }));
-        }
-        catch (OperationCanceledException)
-        {
-            logger.LogInformation("Workspace run {RunId} cancelled", runId);
-            run.CompletedAt = DateTimeOffset.UtcNow;
-            run.Status = WorkspaceRunStatus.Cancelled;
-            run.Error = "Cancelled.";
             await db.SaveChangesAsync(CancellationToken.None);
-            registry.Publish(runId, new WorkspaceEvent("state", new { status = "Cancelled", error = "Cancelled." }));
-            registry.Publish(runId, new WorkspaceEvent("done", new { status = "Cancelled" }));
+        }
+        catch when (step is not null)
+        {
+            // Otherwise the bad row is tried again with every later save, the final status included.
+            db.Entry(step).State = EntityState.Detached;
+            throw;
+        }
+    }
+}
+
+/// <summary>
+/// Executes one workspace run: asks the model for tagged actions, validates and applies
+/// them through <see cref="WorkspaceFiles"/>, and feeds observations back until DONE.
+/// </summary>
+internal sealed class WorkspaceAgentLoop(
+    WorkspaceRun run,
+    WorkspaceFiles files,
+    WorkspacePromptBuilder prompts,
+    LlamaClient llama,
+    WorkspaceRunRegistry registry,
+    WorkspaceOptions options,
+    ILogger logger,
+    Func<CancellationToken, Task<(string Slug, int ContextSize)>> loadedModel,
+    Func<WorkspaceStep?, Task> save)
+{
+    private const int MaxBadReplies = 3;
+    private const int MaxSameAction = 3;
+    private const int MaxErrorsInARow = 6;
+    private const int MaxCutReplies = 5;
+    private const int MaxAttempts = 3;
+
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    /// <summary>First part of a file that did not fit in one reply. It is written to disk only once it is whole.</summary>
+    private sealed record Draft(string Path, WorkspaceActionKind Kind, string Content);
+
+    private readonly Queue<string> _recent = new();
+    private readonly HashSet<string> _completed = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _actions = [];
+    private IReadOnlyList<WorkspacePlanItem>? _plan;
+    private string _project = string.Empty;
+    private string _systemPrompt = string.Empty;
+    private int _contextSize = options.RequiredContextSize;
+    private int _stepIndex;
+    private int _cutReplies;
+    private Draft? _draft;
+
+    /// <summary>The file that is in the prompt in full. Every turn has a new prompt, so it is at most one.</summary>
+    private (string Path, string Hash)? _shown;
+
+    public async Task RunAsync(CancellationToken ct)
+    {
+        try
+        {
+            run.StartedAt = DateTimeOffset.UtcNow;
+            _project = run.ProjectPath = files.NormalizeProject(run.ProjectPath);
+            _systemPrompt = prompts.SystemPrompt(_project, run.Mode, run.Prompt);
+            await SetStateAsync(run.Mode == WorkspaceRunMode.Build ? WorkspaceRunStatus.Planning : WorkspaceRunStatus.Running);
+
+            if (run.Mode != WorkspaceRunMode.Build || await AgreePlanAsync(ct))
+                await WorkAsync(ct);
+        }
+        catch (OperationCanceledException) when (registry.IsCancelled(run.Id))
+        {
+            logger.LogInformation("Workspace run {RunId} cancelled", run.Id);
+            await FinishAsync(WorkspaceRunStatus.Cancelled, "Cancelled.");
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            await FinishAsync(WorkspaceRunStatus.Failed, "The model took too long to answer.");
         }
         catch (WorkspaceException ex)
         {
-            logger.LogWarning(ex, "Workspace run {RunId} failed", runId);
-            await SetStateAsync(WorkspaceRunStatus.Failed, ex.Message, terminal: true);
-            registry.Publish(runId, new WorkspaceEvent("done", new { status = "Failed", error = ex.Message }));
+            logger.LogWarning(ex, "Workspace run {RunId} failed", run.Id);
+            await FinishAsync(WorkspaceRunStatus.Failed, ex.Message);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            logger.LogError(ex, "Workspace run {RunId} failed unexpectedly", runId);
-            var message = "The run failed: " + ex.Message;
-            await SetStateAsync(WorkspaceRunStatus.Failed, message, terminal: true);
-            registry.Publish(runId, new WorkspaceEvent("done", new { status = "Failed", error = message }));
+            logger.LogError(ex, "Workspace run {RunId} failed unexpectedly", run.Id);
+            await FinishAsync(WorkspaceRunStatus.Failed, "The run failed: " + files.Describe(ex).Message);
         }
+        // Any other cancellation means that the API is stopping. The worker records that.
     }
 
-    private async Task<IReadOnlyList<WorkspacePlanItem>> RequestPlanAsync(
-        WorkspaceRun run,
-        string systemPrompt,
-        string project,
-        CancellationToken ct)
+    /* ---------------------------------------------------------------------- plan */
+
+    /// <summary>Gets a plan from the model and waits for the user. False when the run ended here.</summary>
+    private async Task<bool> AgreePlanAsync(CancellationToken ct)
     {
-        var tree = files.BuildTreeSnapshot(project, 4_000);
-        var turn = $"USER REQUEST:\n{run.Prompt}\n\nPROJECT TREE:\n{(string.IsNullOrEmpty(tree) ? "(empty project)" : tree)}\n\n{prompts.PlanPrompt()}";
+        var (plan, leftOut) = await RequestPlanAsync(ct);
+        run.PlanJson = JsonSerializer.Serialize(plan, Json);
+        await AddStepAsync(WorkspaceStepKind.Plan, $"Plan ready: {plan.Count} files", detail: run.PlanJson);
+        if (leftOut.Count > 0)
+            await AddStepAsync(WorkspaceStepKind.Note, "Left out of the plan, because these paths are not allowed: " + string.Join(", ", leftOut));
 
-        for (var attempt = 0; attempt < 3; attempt++)
+        registry.Publish(run.Id, new WorkspaceEvent("plan", new { files = plan }));
+        await SetStateAsync(WorkspaceRunStatus.AwaitingPlanApproval);
+
+        var approved = await registry.WaitForPlanApprovalAsync(run.Id, TimeSpan.FromMinutes(options.PlanApprovalMinutes), ct);
+        if (approved is null)
         {
-            var request = new CompletionRequest
-            {
-                Model = run.ModelSlug!,
-                Messages =
-                [
-                    new ChatTurn("system", systemPrompt),
-                    new ChatTurn("user", attempt == 0 ? turn : turn + "\n\nPrevious reply was invalid. Reply with one PLAN action only.")
-                ],
-                Temperature = _options.Temperature,
-                MaxTokens = _options.MaxOutputTokens,
-                TopP = _options.TopP,
-                EnableThinking = false
-            };
+            await AddStepAsync(WorkspaceStepKind.Note, "The plan was not approved in time.");
+            await FinishAsync(WorkspaceRunStatus.Cancelled, "Plan approval timed out.");
+            return false;
+        }
 
-            var reply = new StringBuilder();
-            await foreach (var delta in llama.StreamAsync(request, ct))
+        // The user may have changed the plan, so use the approved one and not the one from the model.
+        run.PlanJson = approved;
+        _plan = (JsonSerializer.Deserialize<List<WorkspacePlanItem>>(approved, Json) ?? [])
+            .Select(item => item with { Path = ToProjectRelative(item.Path) }).ToList();
+        await SetStateAsync(WorkspaceRunStatus.Running);
+        await AddStepAsync(WorkspaceStepKind.Note, "Plan approved. Building files one at a time.");
+        return true;
+    }
+
+    private async Task<(IReadOnlyList<WorkspacePlanItem> Plan, IReadOnlyList<string> LeftOut)> RequestPlanAsync(CancellationToken ct)
+    {
+        var tree = files.BuildTreeSnapshot(_project, 4_000);
+        var turn = $"PROJECT FILES:\n{(tree.Length == 0 ? "(empty project)" : tree)}\n\n{prompts.PlanPrompt()}";
+        var problem = string.Empty;
+
+        for (var attempt = 0; attempt < MaxBadReplies; attempt++)
+        {
+            var (text, complete) = await AskAsync(turn + problem, ct);
+            var parsed = WorkspaceActionParser.Parse(text, complete);
+            if (parsed.Action?.Kind != WorkspaceActionKind.Plan)
             {
-                if (delta.Text is not null)
-                {
-                    reply.Append(delta.Text);
-                    registry.Publish(run.Id, new WorkspaceEvent("delta", Text: delta.Text));
-                }
+                problem = $"\n\nYour previous reply was not a plan. {parsed.Error} Reply with one PLAN action only.";
+                continue;
             }
 
-            var parsed = WorkspaceActionParser.Parse(reply.ToString());
-            if (!parsed.Ok || parsed.Action is null || parsed.Action.Kind != WorkspaceActionKind.Plan)
-                continue;
-
-            var items = new List<WorkspacePlanItem>();
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
+            var plan = new List<WorkspacePlanItem>();
+            var leftOut = new List<string>();
             foreach (var item in parsed.Action.Plan ?? [])
             {
-                var relative = ToProjectRelative(project, item.Path);
-                if (relative is "." or "" || relative.EndsWith('/') || !seen.Add(relative))
+                if (item.Path.EndsWith('/') || plan.Count >= options.MaxFilesPerBuild)
                     continue;
 
-                // Validate through the same resolver used for writes.
                 try
                 {
-                    _ = files.ToWorkspacePath(project, relative);
+                    // Validate through the same resolver used for writes.
+                    var path = ToProjectRelative(item.Path);
+                    if (path != "." && !plan.Any(p => p.Path.Equals(path, StringComparison.OrdinalIgnoreCase)))
+                        plan.Add(new WorkspacePlanItem(path, item.Purpose));
                 }
                 catch (WorkspaceException)
                 {
-                    continue;
+                    leftOut.Add(item.Path);
                 }
-
-                items.Add(new WorkspacePlanItem(relative, item.Purpose));
-                if (items.Count >= _options.MaxFilesPerBuild)
-                    break;
             }
 
-            if (items.Count > 0)
-                return items;
+            if (plan.Count > 0)
+                return (plan, leftOut);
+            problem = $"\n\nThese paths are not allowed: {string.Join(", ", leftOut)}. Reply with a PLAN that uses other paths.";
         }
 
         throw new WorkspaceException(502, "The model did not produce a usable build plan.");
     }
 
-    private async Task<WorkspaceActionResult> ExecuteAsync(
-        WorkspaceRun run,
-        WorkspaceAction action,
-        string project,
-        CancellationToken ct)
+    /* ---------------------------------------------------------------------- loop */
+
+    private async Task WorkAsync(CancellationToken ct)
     {
-        var userId = run.UserId;
-        var runId = run.Id;
+        var observation = run.Mode == WorkspaceRunMode.Build
+            ? "Start with the first unchecked file in the plan. Write it completely."
+            : "Inspect the project if needed, then perform the requested change.";
+
+        var deadline = DateTimeOffset.UtcNow.AddMinutes(options.MaxRunMinutes);
+        string? correction = null;
+        string? lastSignature = null;
+        var badReplies = 0;
+        var errors = 0;
+        var doneNudges = 0;
+        var noOps = 0;
+
+        for (var executed = 0; executed < options.MaxSteps && DateTimeOffset.UtcNow < deadline;)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var nextFile = NextFile();
+            var turn = prompts.TurnPrompt(
+                files.BuildTreeSnapshot(_project, 2_000), _plan, _completed, _recent, observation, nextFile, _draft?.Path, correction);
+            var (text, complete) = await AskAsync(turn, ct);
+
+            var parsed = WorkspaceActionParser.Parse(text, complete);
+            if (parsed.Action is not { } action)
+            {
+                await AddStepAsync(WorkspaceStepKind.Error, parsed.Error ?? "Unreadable model reply.", detail: parsed.Raw);
+                if (++badReplies >= MaxBadReplies)
+                    throw new WorkspaceException(502, "The model could not produce a valid action after three attempts.");
+                correction = prompts.CorrectionPrompt(parsed.Error ?? "It was not an action.");
+                continue;
+            }
+
+            correction = null;
+            badReplies = 0;
+            executed++;
+
+            var signature = $"{action.Kind}|{action.Path}|{action.To}|{action.Query}|{action.Content}";
+            var repeated = signature == lastSignature;
+            lastSignature = signature;
+            if ((_actions[signature] = _actions.GetValueOrDefault(signature) + 1) > MaxSameAction)
+            {
+                await AddStepAsync(WorkspaceStepKind.Error, "The model repeated the same action without progress.");
+                await FinishAsync(WorkspaceRunStatus.Failed,
+                    "Stopped because the model repeated the same action. Send a more specific instruction to continue.");
+                return;
+            }
+
+            // A small model often repeats PLAN after the plan was approved. Nudge it to the next file.
+            if (action.Kind == WorkspaceActionKind.Plan && _plan is { Count: > 0 })
+            {
+                _shown = null;
+                observation = nextFile is null
+                    ? "The plan is already approved and every file exists. Reply with ACTION: DONE."
+                    : $"PLAN is already approved. Do not send PLAN again. Write {nextFile} now: " +
+                      $"ACTION: WRITE, PATH: {nextFile}, CONTENT:, then a final <<<END>>> line.";
+                await AddStepAsync(WorkspaceStepKind.Error, "Ignored a repeated PLAN action.", detail: observation);
+                Remember(action, observation);
+                continue;
+            }
+
+            if (action.Kind == WorkspaceActionKind.Done)
+            {
+                if ((_draft?.Path ?? nextFile) is { } missing && doneNudges++ < 2)
+                {
+                    _shown = null;
+                    observation = _draft is not null
+                        ? "DONE is premature. " + prompts.ContinuePrompt(_draft.Path, _draft.Content)
+                        : $"DONE is premature: the plan still lists {missing}. " +
+                          $"Write it now with ACTION: WRITE, PATH: {missing}, CONTENT:, then <<<END>>>. " +
+                          "Only reply DONE again if you intentionally skipped that file.";
+                    await AddStepAsync(WorkspaceStepKind.Error, $"DONE ignored: {missing} is not finished.", detail: observation);
+                    Remember(action, observation);
+                    continue;
+                }
+
+                await AddStepAsync(WorkspaceStepKind.Note, string.IsNullOrWhiteSpace(action.Summary) ? "Run complete" : action.Summary,
+                    detail: action.Summary);
+                if (_draft is null)
+                    await FinishAsync(WorkspaceRunStatus.Completed);
+                else
+                    await FinishAsync(WorkspaceRunStatus.Failed, $"The model did not finish {_draft.Path}, so that file was not saved.");
+                return;
+            }
+
+            await AddStepAsync(
+                WorkspaceStepKind.Action,
+                DescribeAction(action),
+                action.Path,
+                action.Kind is WorkspaceActionKind.Write or WorkspaceActionKind.Append ? null : parsed.Raw);
+
+            try
+            {
+                var result = await ExecuteAsync(action, parsed.Cut, repeated, ct);
+                errors = 0;
+                observation = Limit(result.Observation);
+
+                if (result.FilePath is not null &&
+                    action.Kind is WorkspaceActionKind.Write or WorkspaceActionKind.Append or WorkspaceActionKind.Move)
+                {
+                    _completed.Add(WorkspacePromptBuilder.Normalize(result.FilePath));
+                }
+
+                if (result.Change is not null)
+                {
+                    noOps = 0;
+                    doneNudges = 0;
+                    ForgetReads();
+                    await AddStepAsync(
+                        WorkspaceStepKind.File,
+                        files.BuildChangeSummary(result.Change),
+                        result.FilePath,
+                        JsonSerializer.Serialize(result.Change, Json));
+                    registry.Publish(run.Id, new WorkspaceEvent("file", new { path = result.FilePath, change = result.Change }));
+                }
+                else if (repeated)
+                {
+                    observation += "\nYou already did this. Do something else, or reply with ACTION: DONE.";
+                }
+
+                if (parsed.HasMore)
+                    observation += "\nOnly your first action was used. Send the next action now, one per reply.";
+
+                await AddStepAsync(WorkspaceStepKind.Observation, observation);
+
+                if (result.Stop is not null)
+                {
+                    await FinishAsync(WorkspaceRunStatus.Failed, result.Stop);
+                    return;
+                }
+
+                if (result.NoOp && ++noOps >= 2 && NextFile() is null && _draft is null)
+                {
+                    await AddStepAsync(WorkspaceStepKind.Note, "Stopped: the model kept rewriting the same content.");
+                    await FinishAsync(WorkspaceRunStatus.Completed);
+                    return;
+                }
+            }
+            catch (Exception ex) when (ex is WorkspaceException or IOException or UnauthorizedAccessException)
+            {
+                var message = files.Describe(ex).Message;
+                observation = "ERROR: " + message;
+                await AddStepAsync(WorkspaceStepKind.Error, observation, action.Path);
+                if (++errors >= MaxErrorsInARow)
+                {
+                    await FinishAsync(WorkspaceRunStatus.Failed, $"Stopped after {errors} failed actions in a row. The last problem: {message}");
+                    return;
+                }
+            }
+
+            Remember(action, observation);
+
+            if (_plan is { Count: > 0 } && _draft is null && NextFile() is null)
+            {
+                await AddStepAsync(WorkspaceStepKind.Note, "All planned files have been created.");
+                await FinishAsync(WorkspaceRunStatus.Completed);
+                return;
+            }
+        }
+
+        await FinishAsync(WorkspaceRunStatus.Failed, "Stopped after reaching the run limit. Send another message to continue.");
+    }
+
+    /// <summary>One model call. Complete is false when the reply was cut off by a limit.</summary>
+    private async Task<(string Text, bool Complete)> AskAsync(string turn, CancellationToken ct)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            (var model, _contextSize) = await loadedModel(ct);
+            if (run.ModelSlug != model)
+            {
+                var switched = run.ModelSlug is not null;
+                run.ModelSlug = model;
+                if (switched)
+                    await AddStepAsync(WorkspaceStepKind.Note, $"The model was changed to {model}. Continuing with it.");
+            }
+
+            var room = _contextSize - WorkspacePromptBuilder.EstimateTokens(_systemPrompt) - WorkspacePromptBuilder.EstimateTokens(turn) - 64;
+            if (room < 512)
+                throw TooLong();
+
+            var request = new CompletionRequest
+            {
+                Model = model,
+                Messages = [new ChatTurn("system", _systemPrompt), new ChatTurn("user", turn)],
+                Temperature = options.Temperature,
+                MaxTokens = Math.Min(options.MaxOutputTokens, room),
+                TopP = options.TopP,
+                EnableThinking = false
+            };
+
+            var reply = new StringBuilder();
+            string? finish = null;
+            int promptTokens = 0, completionTokens = 0;
+            try
+            {
+                await foreach (var delta in llama.StreamAsync(request, ct))
+                {
+                    if (delta.Text is not null)
+                    {
+                        reply.Append(delta.Text);
+                        registry.Publish(run.Id, new WorkspaceEvent("delta", Text: delta.Text));
+                    }
+
+                    finish = delta.FinishReason ?? finish;
+                    promptTokens = delta.PromptTokens ?? promptTokens;
+                    completionTokens = delta.CompletionTokens ?? completionTokens;
+                }
+                return (reply.ToString(), finish == "stop");
+            }
+            catch (LlamaException ex) when (ex.StatusCode == 400 && ex.Message.Contains("context", StringComparison.OrdinalIgnoreCase))
+            {
+                throw TooLong();
+            }
+            catch (Exception ex) when (ex is HttpRequestException or IOException)
+            {
+                // The model was stopped or switched, or llama-server crashed. The next attempt waits for a model that is loading.
+                logger.LogWarning(ex, "Workspace run {RunId} lost the model", run.Id);
+                if (attempt >= MaxAttempts)
+                    throw new WorkspaceException(502, "The model stopped answering. Load it again in Models, then send another message to continue.");
+                await AddStepAsync(WorkspaceStepKind.Error, "The connection to the model was lost. Trying again.");
+                await Task.Delay(TimeSpan.FromSeconds(1), ct);
+            }
+            finally
+            {
+                run.PromptTokens += promptTokens;
+                run.CompletionTokens += completionTokens;
+            }
+        }
+
+        static WorkspaceException TooLong() => new(413,
+            "The request does not fit in the model's context. Shorten it, or raise Context size in Settings and reload the model.");
+    }
+
+    /* ------------------------------------------------------------------- actions */
+
+    private async Task<WorkspaceActionResult> ExecuteAsync(WorkspaceAction action, bool cut, bool repeated, CancellationToken ct)
+    {
+        // The next prompt shows the result of this action instead of the file.
+        var shown = _shown;
+        _shown = null;
 
         switch (action.Kind)
         {
             case WorkspaceActionKind.List:
             {
-                var wsPath = ToWorkspace(project, action.Path);
-                var entries = files.List(wsPath);
+                var entries = files.List(ToWorkspace(action.Path));
                 if (entries.Count == 0)
-                    return new WorkspaceActionResult("The folder is empty.", null, null);
+                    return new WorkspaceActionResult("The folder is empty.");
 
                 var lines = entries.Take(200).Select(e =>
-                    e.IsDirectory ? Display(project, e.Path) + "/" : $"{Display(project, e.Path)} ({FormatBytes(e.Bytes)})");
-                return new WorkspaceActionResult(string.Join("\n", lines), null, null);
+                    e.IsDirectory ? Display(e.Path) + "/" : $"{Display(e.Path)} ({FormatBytes(e.Bytes)})");
+                return new WorkspaceActionResult(string.Join("\n", lines));
             }
 
             case WorkspaceActionKind.Read:
             {
-                var content = files.Read(ToWorkspace(project, action.Path));
-                var text = content.Content.Length > 4_000 ? content.Content[..4_000] : content.Content;
-                var note = content.Truncated || content.Content.Length > 4_000
-                    ? $"\n\n(truncated; file is {content.Bytes} bytes)"
-                    : string.Empty;
-                return new WorkspaceActionResult($"CONTENT of {Display(project, content.Path)}:\n{text}{note}", null, null);
+                var path = ToProjectRelative(action.Path);
+                var file = files.Read(files.ToWorkspacePath(_project, path));
+                if (Show(path, file) is { } text)
+                    return new WorkspaceActionResult($"CONTENT of {path}:\n{text}");
+
+                return new WorkspaceActionResult(
+                    $"START of {path} (the whole file is {file.Bytes} bytes and does not fit):\n" +
+                    $"{WorkspaceText.CutBytes(PlainLines(file.Content), FileBudget)}\n(cut here)\n" +
+                    "You have not seen the whole file, so you cannot WRITE it. APPEND can add to its end, and new code can go in a new file.");
             }
 
             case WorkspaceActionKind.Write:
             case WorkspaceActionKind.Append:
-            {
-                var relative = ToProjectRelative(project, action.Path);
-                var wsPath = files.ToWorkspacePath(project, relative);
-
-                if (action.Kind == WorkspaceActionKind.Write)
-                {
-                    // Re-writing identical content is a stall signal from small models.
-                    try
-                    {
-                        if (files.Read(wsPath).Content == (action.Content ?? string.Empty))
-                            return new WorkspaceActionResult(
-                                $"OK: {relative} already has that content. Do not write it again; reply DONE.",
-                                null,
-                                relative,
-                                NoOp: true);
-                    }
-                    catch (WorkspaceException ex) when (ex.StatusCode is 404 or 415)
-                    {
-                    }
-                }
-
-                var change = action.Kind == WorkspaceActionKind.Write
-                    ? await files.WriteAsync(wsPath, action.Content ?? string.Empty, null, project, userId, runId, manual: false, ct)
-                    : await files.AppendAsync(wsPath, action.Content ?? string.Empty, project, userId, runId, ct);
-
-                return new WorkspaceActionResult(
-                    $"OK: {(change.Kind == "Create" ? "created" : "wrote")} {relative} ({change.Bytes} bytes).",
-                    change,
-                    relative);
-            }
+                return await WriteAsync(action, cut, repeated, shown, ct);
 
             case WorkspaceActionKind.Mkdir:
             {
-                var relative = ToProjectRelative(project, action.Path);
-                files.CreateDirectory(files.ToWorkspacePath(project, relative));
-                return new WorkspaceActionResult($"OK: created folder {relative}/.", null, null);
+                var path = ToProjectRelative(action.Path);
+                files.CreateDirectory(files.ToWorkspacePath(_project, path));
+                return new WorkspaceActionResult($"OK: created folder {path}/.");
             }
 
             case WorkspaceActionKind.Move:
             {
-                var from = ToProjectRelative(project, action.Path);
-                var to = ToProjectRelative(project, action.To);
+                var from = ToProjectRelative(action.Path);
+                var to = ToProjectRelative(action.To);
+                if (from == "." || to == ".")
+                    throw new WorkspaceException(400, "The project folder itself cannot be moved or replaced.");
+
                 var change = await files.MoveAsync(
-                    files.ToWorkspacePath(project, from),
-                    files.ToWorkspacePath(project, to),
-                    project, userId, runId, ct);
+                    files.ToWorkspacePath(_project, from),
+                    files.ToWorkspacePath(_project, to),
+                    _project, run.UserId, run.Id, ct);
                 return new WorkspaceActionResult($"OK: moved {from} to {to}.", change, to);
             }
 
             case WorkspaceActionKind.Delete:
             {
-                var relative = ToProjectRelative(project, action.Path);
+                var path = ToProjectRelative(action.Path);
                 var change = await files.DeleteAsync(
-                    files.ToWorkspacePath(project, relative), null, project, userId, runId, ct);
-                return new WorkspaceActionResult($"OK: deleted {relative} (moved to trash, undo is available).", change, relative);
+                    files.ToWorkspacePath(_project, path), null, _project, run.UserId, run.Id, ct);
+                return new WorkspaceActionResult($"OK: deleted {path} (moved to trash, undo is available).", change, path);
             }
 
             case WorkspaceActionKind.Search:
             {
-                var scope = ToProjectRelative(project, action.Path);
-                var hits = files.Search(project, action.Query ?? string.Empty, scope == "." ? null : scope);
+                var scope = ToProjectRelative(action.Path);
+                var hits = files.Search(_project, action.Query ?? string.Empty, scope == "." ? null : scope);
                 if (hits.Count == 0)
-                    return new WorkspaceActionResult("No matches.", null, null);
+                    return new WorkspaceActionResult("No matches.");
 
-                var lines = hits.Take(40).Select(h =>
-                    $"{Display(project, h.Path)}:{h.Line}: {h.Preview}");
-                return new WorkspaceActionResult(string.Join("\n", lines), null, null);
+                return new WorkspaceActionResult(string.Join("\n", hits.Take(40).Select(h => $"{Display(h.Path)}:{h.Line}: {h.Preview}")));
             }
 
-            case WorkspaceActionKind.Plan:
-                return new WorkspaceActionResult(
-                    "A plan is only used in build mode before writing. Continue with the next file.",
-                    null, null);
-
-            case WorkspaceActionKind.Done:
-                return new WorkspaceActionResult("Done.", null, null);
-
             default:
-                return new WorkspaceActionResult("Unsupported action.", null, null);
+                return new WorkspaceActionResult(
+                    "PLAN is only used in build mode. Make the requested change with READ, WRITE and the other actions.");
         }
     }
 
-    private static string? NextFile(IReadOnlyList<WorkspacePlanItem>? plan, IReadOnlySet<string> completed)
-        => plan is { Count: > 0 }
-            ? plan.Select(item => item.Path)
-                .FirstOrDefault(path => !completed.Contains(WorkspacePromptBuilder.Normalize(path)))
-            : null;
-
-    private static IReadOnlyList<WorkspacePlanItem> LoadPlan(WorkspaceRun run)
+    private async Task<WorkspaceActionResult> WriteAsync(
+        WorkspaceAction action, bool cut, bool repeated, (string Path, string Hash)? shown, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(run.PlanJson))
-            return [];
-        try
+        var path = ToProjectRelative(action.Path);
+        var target = files.ToWorkspacePath(_project, path);
+        var kind = action.Kind;
+        var content = action.Content ?? string.Empty;
+        var exists = files.FileExists(target);
+
+        // APPEND after a reply that was cut off carries on with the part that was kept.
+        if (kind == WorkspaceActionKind.Append && _draft is { } draft && draft.Path == path)
         {
-            return JsonSerializer.Deserialize<List<WorkspacePlanItem>>(run.PlanJson, Json) ?? [];
+            kind = draft.Kind;
+            content = WorkspaceActionParser.JoinParts(draft.Content, content);
+            repeated = false;
         }
-        catch (JsonException)
+
+        if (cut)
         {
-            return [];
+            if (++_cutReplies >= MaxCutReplies)
+                return new WorkspaceActionResult($"{path} is still not finished.",
+                    Stop: $"The model could not finish {path}, so that file was not saved. Ask for smaller files.");
+
+            // Half a new version of an existing file is worth nothing: the model can no longer see the old one.
+            if (content.Length == 0 || (kind == WorkspaceActionKind.Write && exists))
+                return new WorkspaceActionResult(
+                    $"Your reply was too long and was cut off, so {path} was not changed. " +
+                    "Make a smaller change, or put part of the code in a new file.");
+
+            _draft = new Draft(path, kind, content);
+            return new WorkspaceActionResult(prompts.ContinuePrompt(path, content));
         }
+
+        WorkspaceChangeInfo change;
+        if (kind == WorkspaceActionKind.Append)
+        {
+            if (repeated)
+                return new WorkspaceActionResult($"OK: that text is already at the end of {path}. Do not add it again.", null, path, NoOp: true);
+
+            change = await files.AppendAsync(target, content, _project, run.UserId, run.Id, ct);
+        }
+        else
+        {
+            var current = exists ? files.Read(target) : null;
+            if (current is not null && !string.IsNullOrWhiteSpace(current.Content))
+            {
+                if (!current.Truncated && PlainLines(current.Content).TrimEnd('\n') == content.TrimEnd('\n'))
+                {
+                    if (_draft?.Path == path)
+                        _draft = null;
+                    return new WorkspaceActionResult($"OK: {path} already has that content. Do not write it again.", null, path, NoOp: true);
+                }
+
+                if (string.IsNullOrWhiteSpace(content))
+                    return new WorkspaceActionResult($"The content was empty, so {path} was not changed. Use DELETE to remove a file.");
+
+                // Never replace a file the model cannot see now: it would drop everything it does not remember.
+                if (shown != (path, current.Hash))
+                {
+                    if (Show(path, current) is not { } text)
+                        return new WorkspaceActionResult(
+                            $"{path} already exists and is too long ({current.Bytes} bytes) to rewrite safely, so it was not changed. " +
+                            "Use APPEND to add to its end, or put new code in a new file.");
+
+                    return new WorkspaceActionResult(
+                        $"{path} already exists, so it was not changed yet. CONTENT of {path}:\n{text}\n" +
+                        $"Now send WRITE for {path} again with the complete new file. Keep everything the request does not change.");
+                }
+            }
+
+            change = await files.WriteAsync(target, content, current?.Hash, _project, run.UserId, run.Id, manual: false, ct);
+        }
+
+        if (_draft?.Path == path)
+            _draft = null;
+        _cutReplies = 0;
+        return new WorkspaceActionResult(
+            $"OK: {(change.Kind == "Create" ? "created" : "wrote")} {path} ({change.Bytes} bytes).", change, path);
     }
 
-    private string ToWorkspace(string project, string? actionPath)
-        => files.ToWorkspacePath(project, ToProjectRelative(project, actionPath));
-
-    private static string ToProjectRelative(string project, string? actionPath)
+    /// <summary>The whole text for the prompt, or null when it does not fit. Allows WRITE for this version of the file.</summary>
+    private string? Show(string path, WorkspaceFileContent file)
     {
-        var path = (actionPath ?? ".").Replace('\\', '/').Trim().Trim('`', '"', '\'');
-        while (path.StartsWith("./", StringComparison.Ordinal))
-            path = path[2..];
+        var text = PlainLines(file.Content);
+        if (file.Truncated || Encoding.UTF8.GetByteCount(text) > FileBudget)
+            return null;
 
-        var name = project.Split('/')[^1];
-        if (path.Equals(name, StringComparison.OrdinalIgnoreCase))
-            path = ".";
-        else if (path.StartsWith(name + "/", StringComparison.OrdinalIgnoreCase))
-            path = path[name.Length..].TrimStart('/');
-
-        return path.Length == 0 ? "." : path;
+        _shown = (path, file.Hash);
+        return text;
     }
 
-    private static string Display(string project, string workspaceRelative)
-        => workspaceRelative.StartsWith(project + "/", StringComparison.Ordinal)
-            ? workspaceRelative[(project.Length + 1)..]
-            : workspaceRelative;
+    private int FileBudget => WorkspacePromptBuilder.FileBudget(
+        _contextSize, _systemPrompt, _plan is null ? string.Empty : WorkspacePromptBuilder.PlanText(_plan, _completed));
+
+    /// <summary>Keeps long lists inside the prompt. File content is already checked against the same budget.</summary>
+    private string Limit(string observation)
+    {
+        var text = WorkspaceText.CutBytes(observation, FileBudget + 1_000);
+        return text.Length == observation.Length ? text : text + "\n(cut here)";
+    }
+
+    private static string PlainLines(string text) => text.Replace("\r\n", "\n");
+
+    /* ------------------------------------------------------------------- helpers */
+
+    private string? NextFile()
+        => _plan?.Select(item => item.Path).FirstOrDefault(path => !_completed.Contains(WorkspacePromptBuilder.Normalize(path)));
+
+    private void Remember(WorkspaceAction action, string observation)
+    {
+        _recent.Enqueue($"{DescribeAction(action)}: {WorkspaceText.Fit(observation.Split('\n')[0], 160)}");
+        while (_recent.Count > 3)
+            _recent.Dequeue();
+    }
+
+    /// <summary>After a change it is fine to look again, but writing the same text once more is still a loop.</summary>
+    private void ForgetReads()
+    {
+        foreach (var signature in _actions.Keys.Where(k => !k.StartsWith("Write|") && !k.StartsWith("Append|")).ToList())
+            _actions.Remove(signature);
+    }
+
+    private async Task AddStepAsync(WorkspaceStepKind kind, string summary, string? path = null, string? detail = null)
+    {
+        var step = new WorkspaceStep
+        {
+            RunId = run.Id,
+            Index = _stepIndex++,
+            Kind = kind,
+            Path = path is null ? null : WorkspaceText.Fit(path, 500),
+            Summary = WorkspaceText.Fit(summary, 1_000),
+            Detail = detail is null ? null : WorkspaceText.Fit(detail, 20_000)
+        };
+        await save(step);
+
+        registry.Publish(run.Id, new WorkspaceEvent("step", new
+        {
+            id = step.Id,
+            index = step.Index,
+            kind = kind.ToString().ToLowerInvariant(),
+            path = step.Path,
+            summary = step.Summary,
+            detail = step.Detail,
+            createdAt = step.CreatedAt
+        }, StepIndex: step.Index));
+    }
+
+    private async Task SetStateAsync(WorkspaceRunStatus status, string? error = null)
+    {
+        run.Status = status;
+        run.Error = error is null ? null : WorkspaceText.Fit(error, 2_000);
+        await save(null);
+
+        registry.Publish(run.Id, new WorkspaceEvent("state", new
+        {
+            status = status.ToString(),
+            error = run.Error,
+            promptTokens = run.PromptTokens,
+            completionTokens = run.CompletionTokens
+        }));
+    }
+
+    private async Task FinishAsync(WorkspaceRunStatus status, string? error = null)
+    {
+        run.CompletedAt = DateTimeOffset.UtcNow;
+        await SetStateAsync(status, error);
+        registry.Publish(run.Id, new WorkspaceEvent("done", new { status = status.ToString(), error = run.Error }));
+    }
+
+    private string ToWorkspace(string? actionPath) => files.ToWorkspacePath(_project, ToProjectRelative(actionPath));
+
+    /// <summary>
+    /// Checked path relative to the project, "." for the project itself. Small models often repeat the project
+    /// name; it is dropped, unless the project has a folder with that name.
+    /// </summary>
+    private string ToProjectRelative(string? actionPath)
+    {
+        var full = files.ToWorkspacePath(_project, actionPath);
+        if (full == _project)
+            return ".";
+
+        var path = Display(full);
+        var name = _project.Split('/')[^1];
+        if (!path.Equals(name, StringComparison.OrdinalIgnoreCase) && !path.StartsWith(name + "/", StringComparison.OrdinalIgnoreCase))
+            return path;
+
+        var inside = $"{_project}/{name}";
+        if (files.FolderExists(inside) || files.FileExists(inside))
+            return path;
+        return path.Length == name.Length ? "." : path[(name.Length + 1)..];
+    }
+
+    private string Display(string workspacePath)
+        => workspacePath.StartsWith(_project + "/", StringComparison.Ordinal) ? workspacePath[(_project.Length + 1)..] : workspacePath;
 
     private static string DescribeAction(WorkspaceAction action) => action.Kind switch
     {
@@ -637,13 +757,4 @@ public sealed class WorkspaceAgentService(
         < 1_048_576 => $"{bytes / 1_024.0:0.#} KB",
         _ => $"{bytes / 1_048_576.0:0.#} MB"
     };
-
-    private static void Trim(Queue<string> queue)
-    {
-        while (queue.Count > 3)
-            queue.Dequeue();
-    }
-
-    private static string Truncate(string value, int limit)
-        => value.Length <= limit ? value : value[..limit] + "…";
 }
