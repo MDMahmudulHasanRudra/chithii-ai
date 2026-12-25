@@ -37,9 +37,12 @@ services:
       Inference__ModelsDirectory: /models
       Inference__Port: 8081
       Inference__AutoLoad: "true"
+      Workspace__Root: /workspace
+      Workspace__DisplayRoot: ${WORKSPACE_HOST_PATH:-./workspace}
     volumes:
       - ./models:/models
       - ./logs:/app/logs
+      - ${WORKSPACE_HOST_PATH:-./workspace}:/workspace
     ports:
       # Loopback only: the backend is reached through the frontend proxy, or directly for API clients.
       - "127.0.0.1:5080:8080"

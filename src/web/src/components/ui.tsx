@@ -109,6 +109,39 @@ const paths = {
     </>
   ),
   spark: <path d="M12 2.5 14.2 9l6.5 2.2-6.5 2.2L12 20l-2.2-6.6L3.3 11.2 9.8 9 12 2.5Z" />,
+  code: <path d="m8 6-5 6 5 6M16 6l5 6-5 6" />,
+  folder: (
+    <path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h4.2l2 2h6.8A2.5 2.5 0 0 1 21 9.5v8A2.5 2.5 0 0 1 18.5 20h-13A2.5 2.5 0 0 1 3 17.5v-10Z" />
+  ),
+  file: (
+    <>
+      <path d="M6 3h7l5 5v13H6V3Z" />
+      <path d="M13 3v5h5" />
+    </>
+  ),
+  save: (
+    <>
+      <path d="M5 3h11l3 3v15H5V3Z" />
+      <path d="M8 3v6h8V3M8 21v-7h8v7" />
+    </>
+  ),
+  undo: (
+    <>
+      <path d="M9 7 4 12l5 5" />
+      <path d="M4 12h9a6 6 0 0 1 0 12h-1" />
+    </>
+  ),
+  close: <path d="m6 6 12 12M18 6 6 18" />,
+  play: <path d="M7 4.5 19 12 7 19.5v-15Z" />,
+  stop: <rect x="6" y="6" width="12" height="12" rx="1.5" />,
+  history: (
+    <>
+      <path d="M3 12a9 9 0 1 0 3-6.7" />
+      <path d="M3 4.5V10h5.5" />
+      <path d="M12 7.5V12l3 2" />
+    </>
+  ),
+  chevron: <path d="m9 6 6 6-6 6" />,
 } as const;
 
 export type IconName = keyof typeof paths;

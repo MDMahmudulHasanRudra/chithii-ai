@@ -137,3 +137,17 @@
     scroll-behavior: auto !important;
   }
 }
+
+/* CodeMirror fills the workspace editor pane. */
+.ws-editor > div {
+  height: 100%;
+}
+
+.ws-editor .cm-editor {
+  height: 100%;
+  background: transparent !important;
+}
+
+.ws-editor .cm-scroller {
+  overflow: auto;
+}

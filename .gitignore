@@ -6,10 +6,11 @@
 models/**
 !models/.gitkeep
 
-# --- Runtime data ---
-data/
-backups/
-logs/
+# --- Runtime data (root only: never swallow src/**/workspace UI folders) ---
+/data/
+/backups/
+/logs/
+/workspace/
 
 # --- .NET ---
 bin/

@@ -36,6 +36,20 @@ builder.Services.AddOptions<InferenceOptions>()
             options.ModelsDirectory = fallback;
     });
 
+builder.Services.AddOptions<WorkspaceOptions>()
+    .Bind(builder.Configuration.GetSection("Workspace"))
+    .PostConfigure(options =>
+    {
+        // Running `dotnet run` outside Docker: use the repo-local workspace folder instead
+        // of the container mount path.
+        if (Directory.Exists(options.Root))
+            return;
+
+        var fallback = Path.GetFullPath(Path.Combine(builder.Environment.ContentRootPath, "..", "..", "workspace"));
+        options.Root = fallback;
+        options.DisplayRoot = fallback;
+    });
+
 builder.Services.AddHttpClient("llama", (sp, client) =>
 {
     var options = sp.GetRequiredService<IOptions<InferenceOptions>>().Value;
@@ -50,6 +64,13 @@ builder.Services.AddScoped<ModelRegistryService>();
 builder.Services.AddScoped<SettingsService>();
 builder.Services.AddScoped<KnowledgeService>();
 builder.Services.AddScoped<UsageLogger>();
+builder.Services.AddSingleton<WorkspacePathResolver>();
+builder.Services.AddScoped<WorkspaceFileService>();
+builder.Services.AddScoped<WorkspacePromptBuilder>();
+builder.Services.AddScoped<WorkspaceAgentService>();
+builder.Services.AddSingleton<WorkspaceRunRegistry>();
+builder.Services.AddSingleton<WorkspaceRunQueue>();
+builder.Services.AddHostedService<WorkspaceRunWorker>();
 builder.Services.AddHostedService<InferenceBootstrapService>();
 builder.Services.AddMemoryCache();
 
@@ -88,6 +109,12 @@ builder.Services.AddAuthorization(options =>
     options.AddPolicy("ApiOrAdmin", policy => policy
         .AddAuthenticationSchemes("ApiKey", CookieAuthenticationDefaults.AuthenticationScheme)
         .RequireAuthenticatedUser());
+
+    // Filesystem access is cookie-only on purpose: API keys must never reach the workspace.
+    options.AddPolicy("WorkspaceAdmin", policy => policy
+        .AddAuthenticationSchemes(CookieAuthenticationDefaults.AuthenticationScheme)
+        .RequireAuthenticatedUser()
+        .RequireRole("Admin"));
 });
 
 const string WebCors = "rudra-web";

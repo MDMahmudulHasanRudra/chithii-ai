@@ -177,6 +177,21 @@ public class ChatController(
         if (!status.Running || status.ModelSlug is null)
             return Conflict(new { message = "No model is loaded. Open Models and load one first." });
 
+        try
+        {
+            // The process is "running" before llama.cpp has loaded the weights. Wait it out
+            // instead of forwarding a request that would fail with 503 "Loading model".
+            await manager.WaitUntilReadyAsync(ct);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(new { message = ex.Message });
+        }
+
+        status = manager.Status;
+        if (!status.Running || status.ModelSlug is null)
+            return Conflict(new { message = "No model is loaded. Open Models and load one first." });
+
         var settings = await settingsService.GetAsync(ct);
         var history = await db.ChatMessages.AsNoTracking()
             .Where(m => m.SessionId == id && m.Role != MessageRole.System)
@@ -212,6 +227,7 @@ public class ChatController(
         foreach (var message in history.TakeLast(20))
             turns.Add(new ChatTurn(message.Role.ToString().ToLowerInvariant(), message.Content));
         turns.Add(new ChatTurn("user", userMessage.Content));
+        turns = NormalizeTurns(turns);
 
         var completionRequest = new CompletionRequest
         {
@@ -327,6 +343,31 @@ public class ChatController(
         var json = JsonSerializer.Serialize(new { type, payload }, EventJson);
         await Response.WriteAsync($"data: {json}\n\n", ct);
         await Response.Body.FlushAsync(ct);
+    }
+
+    /// <summary>
+    /// Some chat templates (Gemma 3 in particular) require strictly alternating roles.
+    /// Failed requests leave unanswered user turns behind, so drop stale prompts and
+    /// merge any other consecutive same-role messages before calling the model.
+    /// </summary>
+    private static List<ChatTurn> NormalizeTurns(List<ChatTurn> turns)
+    {
+        var normalized = new List<ChatTurn>();
+        foreach (var turn in turns)
+        {
+            if (normalized.Count > 0 && normalized[^1].Role == turn.Role)
+            {
+                normalized[^1] = turn.Role == "user"
+                    ? turn // keep only the latest unanswered prompt
+                    : new ChatTurn(turn.Role, normalized[^1].Content + "\n\n" + turn.Content);
+            }
+            else
+            {
+                normalized.Add(turn);
+            }
+        }
+
+        return normalized;
     }
 
     private static int EstimateTokens(string value) => Math.Max(1, value.Length / 4);

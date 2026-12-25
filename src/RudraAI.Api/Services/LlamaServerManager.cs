@@ -114,6 +114,7 @@ public sealed class LlamaServerManager(
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly LinkedList<string> _log = new();
     private Process? _process;
+    private volatile bool _ready;
     private InferenceStatus _status = InferenceStatus.Stopped(options.Value.Port);
 
     public InferenceStatus Status
@@ -191,6 +192,7 @@ public sealed class LlamaServerManager(
             _process.EnableRaisingEvents = true;
             _process.Exited += (_, _) =>
             {
+                _ready = false;
                 AppendLog("llama-server exited");
                 lock (_log) { _status = InferenceStatus.Stopped(_options.Port); }
             };
@@ -205,11 +207,39 @@ public sealed class LlamaServerManager(
                 if (_process.HasExited)
                     throw new InvalidOperationException($"llama-server exited with code {_process.ExitCode}. See the log for details.");
                 if (await client.GetAsync("/health", ct) is { IsSuccessStatusCode: true })
+                {
+                    _ready = true;
                     return Status;
+                }
             }
 
             await StopInternalAsync();
             throw new TimeoutException($"llama-server did not become ready within {_options.StartupTimeoutSeconds}s.");
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Blocks inference requests until llama-server has finished loading the model.
+    /// The process is reported as running before that point, and llama.cpp answers 503
+    /// ("Loading model") until weights and context are ready.
+    /// </summary>
+    public async Task WaitUntilReadyAsync(CancellationToken ct)
+    {
+        // LoadAsync/UnloadAsync hold this gate for the whole transition, so waiting here
+        // covers the gap between "load clicked" and "llama-server ready" as well.
+        await _gate.WaitAsync(ct);
+        try
+        {
+            if (_ready && _process is { HasExited: false })
+                return;
+
+            throw new InvalidOperationException(_process is null
+                ? "No model is loaded. Open Models and load one first."
+                : "The model is still loading. Try again in a moment.");
         }
         finally
         {
@@ -233,6 +263,7 @@ public sealed class LlamaServerManager(
 
     private async Task StopInternalAsync()
     {
+        _ready = false;
         if (_process is null)
             return;
 
@@ -250,6 +281,7 @@ public sealed class LlamaServerManager(
         }
         finally
         {
+            _ready = false;
             _process.Dispose();
             _process = null;
             AppendLog("llama-server stopped");

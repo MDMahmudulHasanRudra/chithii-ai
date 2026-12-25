@@ -1,20 +1,31 @@
 # Starts the llama.cpp inference server for Rudra AI (local only).
-# Usage:  powershell -ExecutionPolicy Bypass -File .\scripts\start-model.ps1
+# Usage:
+#   powershell -ExecutionPolicy Bypass -File .\scripts\start-model.ps1
+#   powershell -ExecutionPolicy Bypass -File .\scripts\start-model.ps1 -Model models\gemma3\gemma-3-12b-it-Q4_K_M.gguf
+#   powershell -ExecutionPolicy Bypass -File .\scripts\start-model.ps1 -Model models\qwen3\Qwen3-8B-Q4_K_M.gguf -ContextSize 4096
 
-$Root  = Split-Path -Parent $PSScriptRoot
-$Model = Join-Path $Root "models\qwen3\Qwen3-0.6B-Q4_K_M.gguf"
+param(
+    [string]$Model = "models\qwen3\Qwen3-0.6B-Q4_K_M.gguf",
+    [int]$ContextSize = 2048,
+    [int]$GpuLayers = 99,
+    [int]$Threads = 4
+)
 
-if (-not (Test-Path $Model)) {
-    Write-Error "Model not found: $Model"
+$Root      = Split-Path -Parent $PSScriptRoot
+$ModelPath = if ([System.IO.Path]::IsPathRooted($Model)) { $Model } else { Join-Path $Root $Model }
+$Alias     = [System.IO.Path]::GetFileNameWithoutExtension($ModelPath).ToLowerInvariant()
+
+if (-not (Test-Path $ModelPath)) {
+    Write-Error "Model not found: $ModelPath"
     exit 1
 }
 
 # -ngl 99 => offload all layers to GPU (Vulkan / Intel Iris Xe). Set to 0 for pure CPU.
 llama-server `
-    --model $Model `
+    --model $ModelPath `
     --host 127.0.0.1 `
     --port 8081 `
-    --ctx-size 2048 `
-    --n-gpu-layers 99 `
-    --threads 4 `
-    --alias qwen3-0.6b
+    --ctx-size $ContextSize `
+    --n-gpu-layers $GpuLayers `
+    --threads $Threads `
+    --alias $Alias

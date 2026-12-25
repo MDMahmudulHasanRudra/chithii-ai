@@ -13,6 +13,7 @@ const groups: { label: string; items: { href: string; label: string; icon: IconN
     items: [
       { href: "/dashboard", label: "Dashboard", icon: "dashboard" },
       { href: "/chat", label: "Chat", icon: "chat" },
+      { href: "/workspace", label: "Workspace", icon: "code" },
       { href: "/models", label: "Models", icon: "models" },
       { href: "/knowledge", label: "Knowledge", icon: "knowledge" },
     ],
@@ -74,6 +75,7 @@ export default function Shell({ children }: { children: React.ReactNode }) {
   }
 
   const running = status?.running ?? false;
+  const visibleItems = flat.filter((item) => item.href !== "/workspace" || user?.role === "Admin");
 
   return (
     <div className="flex min-h-dvh bg-base">
@@ -102,7 +104,9 @@ export default function Shell({ children }: { children: React.ReactNode }) {
                 {group.label}
               </p>
               <div className="space-y-0.5">
-                {group.items.map((item) => {
+                {group.items
+                  .filter((item) => item.href !== "/workspace" || user?.role === "Admin")
+                  .map((item) => {
                   const active = pathname === item.href || pathname.startsWith(`${item.href}/`);
                   return (
                     <Link
@@ -194,7 +198,7 @@ export default function Shell({ children }: { children: React.ReactNode }) {
           </div>
 
           <nav className="flex gap-1 overflow-x-auto px-3 pb-2">
-            {flat.map((item) => {
+            {visibleItems.map((item) => {
               const active = pathname === item.href || pathname.startsWith(`${item.href}/`);
               return (
                 <Link

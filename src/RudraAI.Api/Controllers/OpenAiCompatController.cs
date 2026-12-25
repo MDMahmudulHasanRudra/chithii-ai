@@ -84,6 +84,15 @@ public class OpenAiCompatController(
         if (!status.Running || status.ModelSlug is null)
             return StatusCode(503, Error("No model is loaded on this instance.", "service_unavailable"));
 
+        try
+        {
+            await manager.WaitUntilReadyAsync(ct);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return StatusCode(503, Error(ex.Message, "service_unavailable"));
+        }
+
         var settings = await settingsService.GetAsync(ct);
         var turns = request.Messages
             .Where(m => !string.IsNullOrWhiteSpace(m.Content))

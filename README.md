@@ -46,6 +46,8 @@ Nothing except the frontend port is published. `llama.cpp` is never reachable fr
 - **Chat** — streaming answers, per-session history, reasoning channel, knowledge toggle.
 - **Models** — GGUF registry, rescan, upload/import, load/unload/switch, live server log tail.
 - **Knowledge** — text/markdown documents, chunked and injected as context (keyword retrieval).
+- **Workspace / Code** — pick a folder on this PC, then let the local model read, create and edit a
+  real project (build mode plans first, then writes file by file). Admin-only, no shell access.
 - **API keys** — create (shown once), revoke, optional per-minute rate limit.
 - **Usage** — per-request tokens, duration, status; clear log.
 - **Settings** — context size, GPU layers, threads, temperature, max tokens, system prompt, thinking mode.
@@ -72,6 +74,17 @@ GET    /api/knowledge           POST /api/knowledge/upload | /api/knowledge/text
 DELETE /api/knowledge/{id}
 GET    /api/settings            PUT /api/settings
 GET    /api/usage               DELETE /api/usage
+
+Workspace (admin cookie only — API keys are rejected):
+GET    /api/workspace/root      GET /api/workspace/browse?path=
+GET    /api/workspace/tree?path=        GET /api/workspace/file?path=
+PUT    /api/workspace/file              (create/edit, optional expectedHash)
+POST   /api/workspace/folders           POST /api/workspace/file/rename
+DELETE /api/workspace/file?path=
+GET    /api/workspace/changes?path=     POST /api/workspace/changes/{id}/undo
+POST   /api/workspace/runs              GET /api/workspace/runs?projectPath=
+GET    /api/workspace/runs/{id}         GET /api/workspace/runs/{id}/events   → text/event-stream
+POST   /api/workspace/runs/{id}/plan | /approve | /cancel
 ```
 
 Stream events from `/api/chat/sessions/{id}/messages`:
@@ -93,6 +106,40 @@ Invoke-RestMethod http://localhost:5080/v1/chat/completions -Method Post `
 
 Only the subset we implement is supported (no tools, no vision, no logprobs).
 
+## Workspace (code agent)
+
+The **Workspace** page turns a folder on this PC into a project the local model can read and
+write. The agent only gets file operations — there is no terminal, shell or process execution.
+
+```powershell
+# Folder the agent may touch. Created once, outside the repo.
+New-Item -ItemType Directory -Force C:\Users\you\Desktop\RudraProjects
+
+# .env — mounted into the backend at /workspace
+WORKSPACE_HOST_PATH=C:/Users/you/Desktop/RudraProjects
+```
+
+Restart the stack after changing it: `docker compose up -d`. The backend validates every path
+against the mount, rejects `..`, absolute paths, symlinks, and protects `.git`, `node_modules`,
+build output, `.env`, key files and `.rudra` (the backup/trash folder). Each project is its own
+subfolder of the workspace root — the root itself is not editable, so the agent cannot wander
+into a sibling project.
+
+Two modes:
+
+- **Edit / ask** — reads the project and applies the requested change.
+- **Build project** — asks for a plan first; after you approve (and optionally edit) the file
+  list it writes the files one at a time, then summarises.
+
+Each write is backed up and logged in the **Changes** panel, where it can be undone. Runs are
+queued, persisted and streamed over SSE, so refreshing or leaving the page does not stop them;
+the run is re-attached when the project is reopened.
+
+**Model requirements:** set **Context size ≥ 8192** in Settings and reload the model before
+starting a run (a 2048-token context cannot hold the prompt plus a complete file). Qwen3-8B
+Q4_K_M is the practical choice on a 16 GB host; a larger model may not fit in the Docker VM.
+Workspace endpoints require an **admin cookie**; bearer API keys get `401` and cannot reach files.
+
 ## Layout
 
 ```
@@ -100,8 +147,10 @@ RudraAI/
 ├── src/RudraAI.Api/        ASP.NET Core API (Controllers, Data, Entities, Services, Auth)
 │   └── Migrations/         EF Core migrations
 ├── src/web/                Next.js console (app router, src/app/(app)/…)
-├── models/qwen3/           GGUF weights — git-ignored, mounted at /models
-├── scripts/start-model.ps1 Standalone llama-server for Windows dev
+├── models/qwen3/           Qwen3 GGUF weights — git-ignored, mounted at /models
+├── models/gemma3/          Gemma 3 GGUF weights — git-ignored, mounted at /models
+├── workspace/              Fallback workspace when not running in Docker (git-ignored)
+├── scripts/start-model.ps1 Standalone llama-server for Windows dev (-Model path)
 ├── docker-compose.yml
 └── .env                    secrets (git-ignored) · .env.example
 ```
@@ -129,6 +178,9 @@ npm run dev                        # http://localhost:3000, proxies to :5080
 | `Inference__StartupTimeoutSeconds` | `180` | How long to wait for the model to load |
 | `Inference__AutoLoad` | `true` | Load the last-used model on startup |
 | `ConnectionStrings__Default` | — | Npgsql connection string |
+| `Workspace__Root` | `/workspace` | Container path of the mounted workspace |
+| `Workspace__DisplayRoot` | `C:\…\RudraProjects` | Host path shown in the UI |
+| `WORKSPACE_HOST_PATH` (`.env`) | `./workspace` | Host folder bind-mounted at `/workspace` |
 
 Runtime settings (context size, GPU layers, threads, temperature, max tokens, thinking,
 system prompt) are stored in `SystemSettings` and editable from the UI. Context size and
@@ -140,6 +192,8 @@ GPU layers only take effect on the next model load.
   installed. Swapping in an embeddings endpoint is the next step for real RAG.
 - **One model resident at a time.** Switching unloads the previous model first, which is
   deliberate for a single-GPU/16 GB host.
+- **Workspace runs are model-bound.** They need an 8192-token context and are only as good as
+  the loaded model; a full build runs at the model's token rate (~6 tok/s for Qwen3-8B here).
 - Token counts for streamed answers come from llama.cpp's `usage` chunk; when absent they
   are estimated as `characters / 4`.
 - HTTP only. Put a TLS-terminating reverse proxy in front, then set

@@ -115,3 +115,79 @@ export type KnowledgeDocument = {
   chunkCount: number;
   createdAt: string;
 };
+
+export type WorkspaceRootInfo = {
+  root: string;
+  displayRoot: string;
+  exists: boolean;
+  writable: boolean;
+  maxFileBytes: number;
+  maxReadChars: number;
+  requiredContextSize: number;
+};
+
+export type WorkspaceEntry = {
+  name: string;
+  path: string;
+  isDirectory: boolean;
+  bytes: number;
+  modifiedAt: string;
+};
+
+export type WorkspaceFileContent = {
+  path: string;
+  content: string;
+  hash: string;
+  bytes: number;
+  modifiedAt: string;
+  truncated: boolean;
+};
+
+export type WorkspaceChange = {
+  id: string;
+  path: string;
+  previousPath: string | null;
+  kind: "Create" | "Update" | "Delete" | "Rename" | "ManualUpdate";
+  bytes: number;
+  createdAt: string;
+  isUndone: boolean;
+  afterHash: string | null;
+};
+
+export type WorkspacePlanItem = {
+  path: string;
+  purpose: string;
+};
+
+export type WorkspaceRun = {
+  id: string;
+  projectPath: string;
+  prompt: string;
+  mode: "chat" | "build";
+  status:
+    | "Queued"
+    | "Planning"
+    | "AwaitingPlanApproval"
+    | "Running"
+    | "Completed"
+    | "Failed"
+    | "Cancelled";
+  plan: WorkspacePlanItem[] | null;
+  modelSlug: string | null;
+  error: string | null;
+  promptTokens: number;
+  completionTokens: number;
+  createdAt: string;
+  startedAt: string | null;
+  completedAt: string | null;
+};
+
+export type WorkspaceStep = {
+  id: string;
+  index: number;
+  kind: "note" | "action" | "observation" | "file" | "plan" | "error";
+  path: string | null;
+  summary: string;
+  detail: string | null;
+  createdAt: string;
+};
