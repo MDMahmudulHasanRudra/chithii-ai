@@ -34,11 +34,11 @@ public sealed class WorkspaceOptions
         ".ssh", ".aws", ".gnupg"
     ];
 
-    /// <summary>File-name patterns that must never be read or written.</summary>
+    /// <summary>Name patterns of files and folders that must never be read or written.</summary>
     public string[] DeniedFilePatterns { get; set; } =
     [
         ".env", ".env.*",
         "*.pem", "*.key", "*.pfx", "*.p12", "*.keystore",
-        "id_rsa*", ".git-credentials", ".npmrc"
+        "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", ".git-credentials", ".npmrc"
     ];
 }
