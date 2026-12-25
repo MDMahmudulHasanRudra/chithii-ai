@@ -24,10 +24,16 @@ public static class EnvFile
                 continue;
 
             var key = line[..separator].Trim().Replace("__", ":");
-            var value = line[(separator + 1)..].Trim().Trim('"');
-            values[key] = value;
+            values[key] = Unquote(line[(separator + 1)..].Trim());
         }
 
         return values;
     }
+
+    /// <summary>
+    /// Removes one matching pair of quotes around the whole value, as docker compose does.
+    /// Quotes inside it stay, for example in `Host=db;Password="a;b"`.
+    /// </summary>
+    private static string Unquote(string value) =>
+        value.Length >= 2 && value[0] is '"' or '\'' && value[^1] == value[0] ? value[1..^1] : value;
 }

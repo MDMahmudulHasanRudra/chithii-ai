@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using RudraAI.Api.Data;
+using RudraAI.Api.Entities;
 using RudraAI.Api.Services;
 
 namespace RudraAI.Api.Controllers;
@@ -82,6 +83,7 @@ public class DashboardController(
     }
 
     [HttpDelete("usage")]
+    [Authorize(Roles = nameof(UserRole.Admin))]
     public async Task<IActionResult> ClearUsage(CancellationToken ct)
     {
         var count = await db.UsageLogs.ExecuteDeleteAsync(ct);

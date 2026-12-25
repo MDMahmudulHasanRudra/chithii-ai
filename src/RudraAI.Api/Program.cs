@@ -1,5 +1,7 @@
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using RudraAI.Api.Auth;
@@ -73,8 +75,27 @@ builder.Services.AddSingleton<WorkspaceRunQueue>();
 builder.Services.AddHostedService<WorkspaceRunWorker>();
 builder.Services.AddHostedService<InferenceBootstrapService>();
 builder.Services.AddMemoryCache();
+builder.Services.AddSingleton(TimeProvider.System);
+builder.Services.AddSingleton<WindowCounter>();
+builder.Services.AddSingleton<LoginGuard>();
 
-builder.Services.AddControllers();
+// Streams stay open for minutes; do not let them use up the container's whole stop grace period.
+builder.Services.Configure<HostOptions>(options => options.ShutdownTimeout = TimeSpan.FromSeconds(10));
+
+// Docker sets this to a volume, so a rebuilt container still accepts existing sign-ins.
+// Without it (`dotnet run`) ASP.NET Core keeps the keys in the user profile.
+if (builder.Configuration["DataProtection:KeysDirectory"] is { Length: > 0 } keysDirectory)
+{
+    builder.Services.AddDataProtection()
+        .SetApplicationName("RudraAI")
+        .PersistKeysToFileSystem(Directory.CreateDirectory(keysDirectory));
+}
+
+if (builder.Configuration.GetValue("Proxy:TrustForwardedHeaders", false))
+    builder.Services.Configure<ForwardedHeadersOptions>(RequestPipeline.TrustForwardedHeaders);
+
+builder.Services.AddControllers()
+    .ConfigureApiBehaviorOptions(options => options.InvalidModelStateResponseFactory = ApiErrors.InvalidModel);
 builder.Services.AddOpenApi();
 
 builder.Services
@@ -90,6 +111,7 @@ builder.Services
         options.SlidingExpiration = true;
         options.Events = new CookieAuthenticationEvents
         {
+            OnValidatePrincipal = ConsoleSession.ValidateAsync,
             OnRedirectToLogin = context =>
             {
                 context.Response.StatusCode = StatusCodes.Status401Unauthorized;
@@ -117,9 +139,8 @@ builder.Services.AddAuthorization(options =>
         .RequireRole("Admin"));
 });
 
-const string WebCors = "rudra-web";
-builder.Services.AddCors(options => options.AddPolicy(WebCors, policy => policy
-    .WithOrigins("http://localhost:3000")
+builder.Services.AddCors(options => options.AddPolicy(RequestPipeline.WebCors, policy => policy
+    .WithOrigins(RequestPipeline.CorsOrigins(builder.Configuration["Cors:Origins"]))
     .AllowAnyHeader()
     .AllowAnyMethod()
     .AllowCredentials()));
@@ -136,19 +157,9 @@ await using (var scope = app.Services.CreateAsyncScope())
 }
 
 if (app.Environment.IsDevelopment())
-{
     app.MapOpenApi();
-}
-else
-{
-    app.UseHttpsRedirection();
-}
 
-app.UseCors(WebCors);
-app.UseAuthentication();
-app.UseMiddleware<ApiRateLimitMiddleware>();
-app.UseAuthorization();
-
+app.UseRudraPipeline();
 app.MapControllers();
 
 app.Run();

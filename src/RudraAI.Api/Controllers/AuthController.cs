@@ -4,7 +4,9 @@ using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using RudraAI.Api.Auth;
 using RudraAI.Api.Data;
+using RudraAI.Api.Entities;
 using RudraAI.Api.Services;
 
 namespace RudraAI.Api.Controllers;
@@ -14,31 +16,33 @@ public sealed record ChangePasswordRequest(string CurrentPassword, string NewPas
 
 [ApiController]
 [Route("api/auth")]
-public class AuthController(RudraDbContext db) : ControllerBase
+public class AuthController(RudraDbContext db, LoginGuard guard) : ControllerBase
 {
     [HttpPost("login")]
     [AllowAnonymous]
     public async Task<IActionResult> Login([FromBody] LoginRequest request, CancellationToken ct)
     {
+        if (guard.Begin(HttpContext, request.Username) is { } wait)
+        {
+            var minutes = (int)Math.Ceiling(wait.TotalMinutes);
+            Response.Headers.RetryAfter = WindowCounter.Seconds(wait).ToString();
+            return StatusCode(StatusCodes.Status429TooManyRequests, new
+            {
+                message = $"Too many failed sign-ins. Try again in {minutes} minute{(minutes == 1 ? "" : "s")}."
+            });
+        }
+
+        // Always one hash check, so the response time does not reveal which user names exist.
         var user = await db.Users.FirstOrDefaultAsync(u => u.Username == request.Username, ct);
-        if (user is null || !user.IsActive || !PasswordHasher.Verify(request.Password, user.PasswordHash))
+        var passwordOk = PasswordHasher.Verify(request.Password, user?.PasswordHash ?? PasswordHasher.UnknownUserHash);
+        if (user is null || !user.IsActive || !passwordOk)
             return Unauthorized(new { message = "Invalid username or password." });
 
         user.LastLoginAt = DateTimeOffset.UtcNow;
         await db.SaveChangesAsync(ct);
 
-        var claims = new List<Claim>
-        {
-            new(ClaimTypes.NameIdentifier, user.Id.ToString()),
-            new(ClaimTypes.Name, user.Username),
-            new(ClaimTypes.Role, user.Role.ToString())
-        };
-
-        var identity = new ClaimsIdentity(claims, CookieAuthenticationDefaults.AuthenticationScheme);
-        await HttpContext.SignInAsync(
-            CookieAuthenticationDefaults.AuthenticationScheme,
-            new ClaimsPrincipal(identity),
-            new AuthenticationProperties { IsPersistent = true, ExpiresUtc = DateTimeOffset.UtcNow.AddDays(7) });
+        guard.Succeeded(HttpContext, request.Username);
+        await SignInAsync(user);
 
         return Ok(new { user.Id, user.Username, role = user.Role.ToString() });
     }
@@ -81,12 +85,20 @@ public class AuthController(RudraDbContext db) : ControllerBase
         if (!PasswordHasher.Verify(request.CurrentPassword, user.PasswordHash))
             return BadRequest(new { message = "Current password is incorrect." });
 
-        if (request.NewPassword.Length < 4)
-            return BadRequest(new { message = "New password must be at least 4 characters." });
+        if (request.NewPassword.Length < PasswordHasher.MinimumLength)
+            return BadRequest(new { message = $"New password must be at least {PasswordHasher.MinimumLength} characters." });
 
         user.PasswordHash = PasswordHasher.Hash(request.NewPassword);
         await db.SaveChangesAsync(ct);
 
+        // The new hash ends every session; this one gets a fresh cookie.
+        await SignInAsync(user);
+
         return Ok(new { message = "Password updated." });
     }
+
+    private Task SignInAsync(User user) => HttpContext.SignInAsync(
+        CookieAuthenticationDefaults.AuthenticationScheme,
+        ConsoleSession.CreatePrincipal(user),
+        new AuthenticationProperties { IsPersistent = true, ExpiresUtc = DateTimeOffset.UtcNow.AddDays(7) });
 }

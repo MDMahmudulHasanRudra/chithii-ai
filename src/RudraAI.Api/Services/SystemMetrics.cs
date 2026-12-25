@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.InteropServices;
 using RudraAI.Api.Entities;
 using RudraAI.Api.Data;
@@ -18,27 +19,27 @@ public static class SystemMetricsReader
 {
     public static SystemMetrics Read()
     {
-        var info = GC.GetGCMemoryInfo();
-        var totalMb = info.TotalAvailableMemoryBytes / 1024d / 1024d;
-        double? availableMb = null;
+        // Outside Linux this is the physical memory. On Linux it is the GC's own heap limit, so it is replaced below.
+        double totalBytes = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+        var availableBytes = totalBytes;
         double? load1 = null;
 
         if (OperatingSystem.IsLinux())
         {
             try
             {
-                foreach (var line in File.ReadLines("/proc/meminfo"))
-                {
-                    if (!line.StartsWith("MemAvailable:")) continue;
-                    var kb = double.Parse(line.Split(' ', StringSplitOptions.RemoveEmptyEntries)[1]);
-                    availableMb = kb / 1024d;
-                    break;
-                }
+                var memory = ReadMemory(
+                    File.ReadAllText("/proc/meminfo"),
+                    ReadCgroup("memory.max"),
+                    ReadCgroup("memory.current"),
+                    ReadCgroup("memory.stat"));
+                if (memory is { } bytes)
+                    (totalBytes, availableBytes) = bytes;
 
                 var load = File.ReadAllText("/proc/loadavg").Split(' ')[0];
-                load1 = double.Parse(load, System.Globalization.CultureInfo.InvariantCulture);
+                load1 = double.Parse(load, CultureInfo.InvariantCulture);
             }
-            catch (Exception ex) when (ex is IOException or FormatException or IndexOutOfRangeException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FormatException)
             {
                 // metrics are best-effort
             }
@@ -50,12 +51,52 @@ public static class SystemMetricsReader
             Os: RuntimeInformation.OSDescription,
             Framework: RuntimeInformation.FrameworkDescription,
             ProcessorCount: Environment.ProcessorCount,
-            TotalMemoryMb: Math.Round(totalMb),
-            AvailableMemoryMb: Math.Round(availableMb ?? totalMb),
+            TotalMemoryMb: Math.Round(totalBytes / 1024d / 1024d),
+            AvailableMemoryMb: Math.Round(availableBytes / 1024d / 1024d),
             ProcessMemoryMb: Math.Round(process.WorkingSet64 / 1024d / 1024d),
             LoadAverage1m: load1,
             UptimeHours: Math.Round((DateTime.Now - process.StartTime).TotalHours, 1));
     }
+
+    /// <summary>
+    /// /proc/meminfo describes the whole host even inside a container, so a cgroup v2 memory limit,
+    /// when there is one, caps both numbers. Page cache the kernel can drop does not count as used.
+    /// </summary>
+    internal static (double Total, double Available)? ReadMemory(
+        string meminfo, string? limit, string? current, string? stat)
+    {
+        if (Field(meminfo, "MemTotal:") is not { } totalKb || Field(meminfo, "MemAvailable:") is not { } availableKb)
+            return null;
+
+        double total = totalKb * 1024d, available = availableKb * 1024d;
+
+        // "max" means no limit.
+        if (Number(limit) is { } max && max < total)
+        {
+            total = max;
+            var used = (Number(current) ?? 0) - (Field(stat, "inactive_file") ?? 0);
+            available = Math.Clamp(max - used, 0, Math.Min(available, max));
+        }
+
+        return (total, available);
+    }
+
+    private static string? ReadCgroup(string file)
+    {
+        var path = Path.Combine("/sys/fs/cgroup", file);
+        return File.Exists(path) ? File.ReadAllText(path) : null;
+    }
+
+    private static long? Field(string? text, string name) =>
+        text?.Split('\n')
+            .Select(line => line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+            .Where(parts => parts.Length > 1 && parts[0] == name)
+            .Select(parts => Number(parts[1]))
+            .FirstOrDefault();
+
+    private static long? Number(string? text) =>
+        long.TryParse(text, NumberStyles.AllowLeadingWhite | NumberStyles.AllowTrailingWhite,
+            CultureInfo.InvariantCulture, out var value) ? value : null;
 }
 
 public sealed class UsageLogger(RudraDbContext db)

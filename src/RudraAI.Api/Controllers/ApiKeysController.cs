@@ -12,9 +12,11 @@ public sealed record CreateApiKeyRequest(string Name, int? RateLimitPerMinute);
 
 [ApiController]
 [Route("api/apikeys")]
-[Authorize]
+[Authorize(Roles = nameof(UserRole.Admin))]
 public class ApiKeysController(RudraDbContext db) : ControllerBase
 {
+    private const int MaxNameLength = 100;
+
     [HttpGet]
     public async Task<IActionResult> List(CancellationToken ct)
     {
@@ -39,8 +41,8 @@ public class ApiKeysController(RudraDbContext db) : ControllerBase
     [HttpPost]
     public async Task<IActionResult> Create([FromBody] CreateApiKeyRequest request, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(request.Name))
-            return BadRequest(new { message = "Name is required." });
+        if (ValidateName(request.Name) is { } problem)
+            return BadRequest(new { message = problem });
 
         var userIdClaim = User.FindFirstValue(ClaimTypes.NameIdentifier);
         if (!Guid.TryParse(userIdClaim, out var userId))
@@ -82,5 +84,13 @@ public class ApiKeysController(RudraDbContext db) : ControllerBase
         key.RevokedAt = DateTimeOffset.UtcNow;
         await db.SaveChangesAsync(ct);
         return Ok(new { message = "API key revoked." });
+    }
+
+    /// <summary>What is wrong with the name, or null when it can be stored.</summary>
+    internal static string? ValidateName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            return "Name is required.";
+        return name.Trim().Length > MaxNameLength ? $"Name must be at most {MaxNameLength} characters." : null;
     }
 }

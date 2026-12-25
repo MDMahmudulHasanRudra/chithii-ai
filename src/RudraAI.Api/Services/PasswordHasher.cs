@@ -9,6 +9,12 @@ public static class PasswordHasher
     private const int SaltSize = 16;
     private const int KeySize = 32;
 
+    /// <summary>For new passwords only; shorter existing ones keep working.</summary>
+    public const int MinimumLength = 8;
+
+    /// <summary>Matches no known password. Checked when the user name does not exist, to take the same time.</summary>
+    public static readonly string UnknownUserHash = Hash(Convert.ToHexString(RandomNumberGenerator.GetBytes(KeySize)));
+
     public static string Hash(string password)
     {
         var salt = RandomNumberGenerator.GetBytes(SaltSize);
