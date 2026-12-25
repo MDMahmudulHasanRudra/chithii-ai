@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo } from "react";
+import { useCallback, useMemo } from "react";
 import CodeMirror from "@uiw/react-codemirror";
 import type { Extension } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
@@ -54,7 +54,7 @@ const surface = EditorView.theme({
   ".cm-gutters": {
     backgroundColor: "transparent",
     borderRight: "1px solid var(--color-line)",
-    color: "color-mix(in srgb, var(--color-muted) 70%, transparent)",
+    color: "var(--color-muted)",
   },
   ".cm-activeLine": { backgroundColor: "rgba(34, 197, 94, 0.055)" },
   ".cm-activeLineGutter": { backgroundColor: "transparent" },
@@ -64,6 +64,16 @@ const surface = EditorView.theme({
   },
 });
 
+// Kept outside the component: a new object on every render makes the editor rebuild itself.
+const setup = {
+  autocompletion: false,
+  foldGutter: true,
+  bracketMatching: true,
+  highlightActiveLine: true,
+  highlightActiveLineGutter: false,
+};
+
+/** Render it with `key={path}`: a shared editor would let Undo bring back text of another file. */
 export default function CodeEditor({
   path,
   value,
@@ -73,12 +83,21 @@ export default function CodeEditor({
   path: string;
   value: string;
   readOnly: boolean;
-  onChange: (value: string) => void;
+  /** Must be a stable function. */
+  onChange: (path: string, value: string) => void;
 }) {
   const extensions = useMemo(
-    () => [...languageFor(path), EditorView.lineWrapping, surface],
+    () => [
+      ...languageFor(path),
+      EditorView.lineWrapping,
+      EditorView.contentAttributes.of({
+        "aria-label": `Editor for ${path}. Press Escape, then Tab, to leave it.`,
+      }),
+      surface,
+    ],
     [path]
   );
+  const change = useCallback((next: string) => onChange(path, next), [onChange, path]);
 
   return (
     <div className="ws-editor h-full min-h-0 overflow-hidden">
@@ -87,15 +106,9 @@ export default function CodeEditor({
         height="100%"
         theme={oneDark}
         extensions={extensions}
-        onChange={onChange}
+        onChange={change}
         readOnly={readOnly}
-        basicSetup={{
-          autocompletion: false,
-          foldGutter: true,
-          bracketMatching: true,
-          highlightActiveLine: true,
-          highlightActiveLineGutter: false,
-        }}
+        basicSetup={setup}
       />
     </div>
   );

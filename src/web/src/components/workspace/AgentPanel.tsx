@@ -3,13 +3,11 @@
 import { useEffect, useRef, useState } from "react";
 import { relativeTime } from "@/lib/api";
 import type { WorkspacePlanItem, WorkspaceRun, WorkspaceStep } from "@/lib/types";
+import type { ModelPhase } from "@/components/admin/useInference";
+import { Messages, PhaseBadge } from "@/components/admin/feedback";
 import { Badge, Icon, Spinner, btn, input } from "@/components/ui";
-
-const activeStatuses = ["Queued", "Planning", "AwaitingPlanApproval", "Running"];
-
-export function isRunActive(status: string): boolean {
-  return activeStatuses.includes(status);
-}
+import PlanEditor from "@/components/workspace/PlanEditor";
+import { isRunActive } from "@/components/workspace/useAgentRun";
 
 const stepVisual: Record<
   WorkspaceStep["kind"],
@@ -23,13 +21,23 @@ const stepVisual: Record<
   note: { icon: "spark", tone: "text-muted" },
 };
 
-function statusTone(status: WorkspaceRun["status"]): "default" | "good" | "warn" | "bad" {
-  if (status === "Completed") return "good";
-  if (status === "Failed") return "bad";
-  if (status === "Cancelled") return "default";
-  if (status === "AwaitingPlanApproval") return "warn";
-  return "warn";
-}
+const statusVisual: Record<
+  WorkspaceRun["status"],
+  { label: string; tone: "default" | "good" | "warn" | "bad" }
+> = {
+  Queued: { label: "Waiting to start", tone: "warn" },
+  Planning: { label: "Planning", tone: "warn" },
+  AwaitingPlanApproval: { label: "Waiting for you", tone: "warn" },
+  Running: { label: "Running", tone: "warn" },
+  Completed: { label: "Done", tone: "good" },
+  Failed: { label: "Failed", tone: "bad" },
+  Cancelled: { label: "Stopped", tone: "default" },
+};
+
+const modes = [
+  { value: "chat", label: "Edit or ask" },
+  { value: "build", label: "Build a project" },
+] as const;
 
 function elapsed(run: WorkspaceRun, now: number): string {
   const start = new Date(run.startedAt ?? run.createdAt).getTime();
@@ -40,345 +48,249 @@ function elapsed(run: WorkspaceRun, now: number): string {
 }
 
 export default function AgentPanel({
+  className,
   run,
   steps,
   liveText,
   runs,
-  modelReady,
-  busy,
+  modelPhase,
+  canStart,
+  starting,
+  stopping,
+  approving,
+  reconnecting,
   error,
   onStart,
-  onCancel,
+  onStop,
   onApprove,
   onSelectRun,
   onClearRun,
 }: {
+  className: string;
   run: WorkspaceRun | null;
   steps: WorkspaceStep[];
   liveText: string;
   runs: WorkspaceRun[];
-  modelReady: boolean;
-  busy: boolean;
+  modelPhase: ModelPhase;
+  /** False while the project, the model or the context size does not allow a run. */
+  canStart: boolean;
+  starting: boolean;
+  stopping: boolean;
+  approving: boolean;
+  reconnecting: boolean;
   error: string | null;
-  onStart: (prompt: string, mode: "chat" | "build") => Promise<void>;
-  onCancel: () => Promise<void>;
-  onApprove: (files: WorkspacePlanItem[]) => Promise<void>;
+  onStart: (prompt: string, mode: WorkspaceRun["mode"]) => void;
+  onStop: () => void;
+  onApprove: (files: WorkspacePlanItem[]) => void;
   onSelectRun: (id: string) => void;
   onClearRun: () => void;
 }) {
   const [prompt, setPrompt] = useState("");
-  const [mode, setMode] = useState<"chat" | "build">("chat");
-  const planSourceKey = `${run?.id ?? ""}:${JSON.stringify(run?.plan ?? [])}`;
-  const [planDraft, setPlanDraft] = useState<{
-    key: string;
-    files: WorkspacePlanItem[];
-    newPath: string;
-  }>(() => ({ key: planSourceKey, files: run?.plan ?? [], newPath: "" }));
+  const [mode, setMode] = useState<WorkspaceRun["mode"]>("chat");
   const [historyOpen, setHistoryOpen] = useState(false);
   const [now, setNow] = useState(() => Date.now());
-  const bottomRef = useRef<HTMLDivElement>(null);
-
-  const planFiles = planDraft.key === planSourceKey ? planDraft.files : (run?.plan ?? []);
-  const newPlanPath = planDraft.key === planSourceKey ? planDraft.newPath : "";
-
-  function setPlanFiles(updater: (current: WorkspacePlanItem[]) => WorkspacePlanItem[]) {
-    setPlanDraft((draft) => {
-      const base = draft.key === planSourceKey ? draft.files : (run?.plan ?? []);
-      const currentNewPath = draft.key === planSourceKey ? draft.newPath : "";
-      return { key: planSourceKey, files: updater(base), newPath: currentNewPath };
-    });
-  }
-
-  function setNewPlanPath(value: string) {
-    setPlanDraft((draft) => {
-      const base = draft.key === planSourceKey ? draft.files : (run?.plan ?? []);
-      return { key: planSourceKey, files: base, newPath: value };
-    });
-  }
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const followRef = useRef(true);
 
   const active = run ? isRunActive(run.status) : false;
+  const awaitingPlan = run?.status === "AwaitingPlanApproval";
+  const ready = canStart && !starting && prompt.trim() !== "";
 
   useEffect(() => {
     if (!active) return;
-    const tick = () => setNow(Date.now());
-    const immediate = setTimeout(tick, 0);
-    const timer = setInterval(tick, 1_000);
-    return () => {
-      clearTimeout(immediate);
-      clearInterval(timer);
-    };
-  }, [active, run?.id]);
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, [active]);
 
+  // Follow new output, but leave the panel alone after the user scrolled up to read.
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ block: "end" });
-  }, [steps.length, liveText, run?.status]);
+    const box = scrollRef.current;
+    if (box && active && !awaitingPlan && followRef.current) box.scrollTop = box.scrollHeight;
+  }, [steps.length, liveText, active, awaitingPlan]);
 
-  async function start() {
-    const value = prompt.trim();
-    if (!value || busy) return;
-    await onStart(value, mode);
-    setPrompt("");
+  function start() {
+    if (ready) onStart(prompt.trim(), mode);
+  }
+
+  // The request is on its way once a run is shown; until then the text stays, so a refusal loses nothing.
+  const [shownRun, setShownRun] = useState(run?.id);
+  if (run?.id !== shownRun) {
+    setShownRun(run?.id);
+    if (run && run.prompt === prompt.trim()) setPrompt("");
   }
 
   return (
-    <aside className="flex min-h-0 flex-col rounded-card border border-line bg-card">
+    <aside
+      aria-label="Agent"
+      className={`min-h-0 flex-col overflow-hidden rounded-card border border-line bg-card ${className}`}
+    >
       <header className="flex items-center justify-between gap-2 border-b border-line px-3 py-2.5">
-        <div className="flex items-center gap-2">
+        <h2 className="flex items-center gap-2 text-[12.5px] font-semibold text-fg">
           <Icon name="spark" className="h-3.5 w-3.5 text-accent" />
-          <span className="text-[12px] font-semibold text-fg">Agent</span>
-          {run && active && <Spinner className="h-3 w-3 text-accent" />}
-        </div>
-        <Badge tone={modelReady ? "good" : "warn"} dot>
-          {modelReady ? "model ready" : "no model"}
-        </Badge>
+          Agent
+        </h2>
+        <span className="flex items-center gap-1.5 text-[11.5px] text-muted">
+          Model <PhaseBadge phase={modelPhase} />
+        </span>
       </header>
 
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
-        {error && (
-          <p className="flex items-start gap-2 rounded-lg border border-danger/35 bg-danger/10 px-2.5 py-2 text-[11.5px] text-danger">
-            <Icon name="warning" className="mt-px h-3.5 w-3.5 shrink-0" />
-            <span className="break-words">{error}</span>
-          </p>
-        )}
+      <div
+        ref={scrollRef}
+        onScroll={(event) => {
+          const box = event.currentTarget;
+          followRef.current = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+        }}
+        className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3"
+      >
+        <Messages error={error} />
 
         {!run && (
-          <div className="space-y-2.5">
-            <p className="text-[11.5px] leading-relaxed text-muted">
-              Describe what to build or change. The agent reads and writes files only — it never
-              runs shell commands.
-            </p>
+          <form
+            className="space-y-3"
+            onSubmit={(event) => {
+              event.preventDefault();
+              start();
+            }}
+          >
+            <label className="block">
+              <span className="mb-1.5 block text-[12px] leading-relaxed text-muted">
+                Describe what to build or change. The agent reads and writes files; it never runs commands.
+              </span>
+              <textarea
+                value={prompt}
+                onChange={(event) => setPrompt(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter" || !(event.ctrlKey || event.metaKey)) return;
+                  event.preventDefault();
+                  start();
+                }}
+                rows={5}
+                placeholder="Build a todo app with plain HTML, CSS and JavaScript…"
+                className={`${input} resize-y leading-relaxed`}
+              />
+            </label>
 
-            <textarea
-              value={prompt}
-              onChange={(event) => setPrompt(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) void start();
-              }}
-              rows={4}
-              placeholder="Build a todo app with plain HTML, CSS and JavaScript…"
-              className={`${input} resize-none leading-relaxed`}
-            />
-
-            <div className="grid grid-cols-2 gap-1 rounded-lg border border-line bg-shell p-1">
-              <button
-                type="button"
-                onClick={() => setMode("chat")}
-                className={`rounded-md px-2 py-1.5 text-[11.5px] font-medium transition-colors ${
-                  mode === "chat" ? "bg-raised text-fg" : "text-muted hover:text-fg"
-                }`}
-              >
-                Edit / ask
-              </button>
-              <button
-                type="button"
-                onClick={() => setMode("build")}
-                className={`rounded-md px-2 py-1.5 text-[11.5px] font-medium transition-colors ${
-                  mode === "build" ? "bg-raised text-fg" : "text-muted hover:text-fg"
-                }`}
-              >
-                Build project
-              </button>
+            <div
+              role="group"
+              aria-label="Kind of task"
+              className="grid grid-cols-2 gap-1 rounded-lg border border-line bg-shell p-1"
+            >
+              {modes.map((item) => (
+                <button
+                  key={item.value}
+                  type="button"
+                  aria-pressed={mode === item.value}
+                  onClick={() => setMode(item.value)}
+                  className={`rounded-md px-2 py-1.5 text-[12px] font-medium transition-colors ${
+                    mode === item.value ? "bg-raised text-fg" : "text-muted hover:text-fg"
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
             </div>
 
-            <button
-              type="button"
-              onClick={() => void start()}
-              disabled={!prompt.trim() || busy || !modelReady}
-              className={`${btn.primary} w-full`}
-            >
-              {busy ? <Spinner /> : <Icon name="play" className="h-3.5 w-3.5" />}
-              {mode === "build" ? "Plan & build" : "Run agent"}
+            <button type="submit" disabled={!ready} className={`${btn.primary} w-full`}>
+              {starting ? <Spinner /> : <Icon name="play" className="h-3.5 w-3.5" />}
+              {mode === "build" ? "Make a plan" : "Run agent"}
             </button>
 
-            <p className="text-[10.5px] leading-relaxed text-muted/65">
-              Tip: Ctrl+Enter runs. Build mode asks for a plan first, then writes files one at a time.
+            <p className="text-[11.5px] leading-relaxed text-muted">
+              {mode === "build"
+                ? "You check the list of files first. Then the agent writes them one by one."
+                : "The agent works on the saved files of this project. Ctrl+Enter also starts it."}
             </p>
-          </div>
+          </form>
         )}
 
         {run && (
-          <div className="space-y-2.5">
+          <div className="space-y-3">
             <div className="rounded-lg border border-line bg-shell/60 p-2.5">
               <div className="flex flex-wrap items-center gap-1.5">
-                <Badge tone={statusTone(run.status)} dot={active}>
-                  {run.status === "AwaitingPlanApproval" ? "Awaiting approval" : run.status}
-                </Badge>
-                <Badge>{run.mode === "build" ? "build" : "edit"}</Badge>
-                <span className="ml-auto font-mono text-[10px] text-muted">
-                  {elapsed(run, now)}
+                <span role="status" className="inline-flex">
+                  <Badge tone={statusVisual[run.status].tone} dot={active}>
+                    {stopping ? "Stopping" : statusVisual[run.status].label}
+                  </Badge>
                 </span>
+                <Badge>{run.mode === "build" ? "Build" : "Edit"}</Badge>
+                <span className="ml-auto font-mono text-[11px] text-muted">{elapsed(run, now)}</span>
               </div>
-              <p className="mt-2 line-clamp-3 text-[11.5px] leading-relaxed text-muted">
+              <p className="mt-2 line-clamp-3 text-[12px] leading-relaxed text-muted [overflow-wrap:anywhere]">
                 {run.prompt}
               </p>
               {run.error && run.status !== "Completed" && (
-                <p className="mt-1.5 text-[11px] text-danger">{run.error}</p>
+                <p
+                  className={`mt-1.5 text-[12px] [overflow-wrap:anywhere] ${
+                    run.status === "Failed" ? "text-danger" : "text-muted"
+                  }`}
+                >
+                  {run.error}
+                </p>
               )}
             </div>
 
-            {run.status === "AwaitingPlanApproval" && (
-              <div className="space-y-2 rounded-lg border border-accent/35 bg-accent/[0.06] p-2.5">
-                <p className="flex items-center gap-1.5 text-[11.5px] font-medium text-accent">
-                  <Icon name="check" className="h-3.5 w-3.5" />
-                  Review the plan
-                </p>
+            <p
+              role="status"
+              className={
+                reconnecting
+                  ? "flex items-center gap-2 rounded-lg border border-warn/30 bg-warn/[0.08] px-2.5 py-2 text-[12px] text-warn"
+                  : "sr-only"
+              }
+            >
+              {reconnecting && (
+                <>
+                  <Spinner className="h-3 w-3 shrink-0" />
+                  Connection lost. The run goes on; connecting again.
+                </>
+              )}
+            </p>
 
-                <div className="max-h-56 space-y-1 overflow-y-auto pr-1">
-                  {planFiles.map((file, index) => (
-                    <div key={`${file.path}-${index}`} className="flex items-center gap-1">
-                      <input
-                        value={file.path}
-                        onChange={(event) =>
-                          setPlanFiles((current) =>
-                            current.map((item, i) =>
-                              i === index ? { ...item, path: event.target.value } : item
-                            )
-                          )
-                        }
-                        className={`${input} h-7 min-w-0 flex-1 px-2 py-0.5 font-mono text-[10.5px]`}
-                      />
-                      <input
-                        value={file.purpose}
-                        onChange={(event) =>
-                          setPlanFiles((current) =>
-                            current.map((item, i) =>
-                              i === index ? { ...item, purpose: event.target.value } : item
-                            )
-                          )
-                        }
-                        placeholder="purpose"
-                        className={`${input} h-7 w-24 shrink-0 px-2 py-0.5 text-[10.5px]`}
-                      />
-                      <button
-                        type="button"
-                        aria-label={`Remove ${file.path}`}
-                        onClick={() => setPlanFiles((current) => current.filter((_, i) => i !== index))}
-                        className="grid h-7 w-6 shrink-0 place-items-center rounded text-muted transition-colors hover:text-danger"
-                      >
-                        <Icon name="close" className="h-3 w-3" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
+            {steps.length > 0 && (
+              <ol className="space-y-1" role="log" aria-label="Steps of this run">
+                {steps.map((step) => (
+                  <Step key={step.id} step={step} />
+                ))}
+              </ol>
+            )}
 
-                <div className="flex gap-1">
-                  <input
-                    value={newPlanPath}
-                    onChange={(event) => setNewPlanPath(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key !== "Enter") return;
-                      const value = newPlanPath.trim();
-                      if (!value) return;
-                      setPlanFiles((current) => [...current, { path: value, purpose: "" }]);
-                      setNewPlanPath("");
-                    }}
-                    placeholder="add file path"
-                    className={`${input} h-7 flex-1 px-2 py-0.5 font-mono text-[10.5px]`}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const value = newPlanPath.trim();
-                      if (!value) return;
-                      setPlanFiles((current) => [...current, { path: value, purpose: "" }]);
-                      setNewPlanPath("");
-                    }}
-                    className={`${btn.ghost} px-2 py-1`}
-                  >
-                    <Icon name="plus" className="h-3 w-3" />
-                  </button>
-                </div>
+            {awaitingPlan && run.plan && (
+              <PlanEditor
+                key={run.id}
+                plan={run.plan}
+                approving={approving}
+                stopping={stopping}
+                onApprove={onApprove}
+                onDiscard={onStop}
+              />
+            )}
 
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() => void onApprove(planFiles)}
-                    disabled={busy || planFiles.length === 0}
-                    className={`${btn.primary} flex-1`}
-                  >
-                    {busy ? <Spinner /> : <Icon name="play" className="h-3.5 w-3.5" />}
-                    Approve & build
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void onCancel()}
-                    disabled={busy}
-                    className={btn.danger}
-                  >
-                    Cancel
-                  </button>
-                </div>
+            {active && !awaitingPlan && liveText && (
+              <div className="rounded-md border border-line bg-shell/70 px-2 py-1.5">
+                <p className="mb-0.5 text-[11px] text-muted">The model is writing</p>
+                <pre className="max-h-28 overflow-hidden whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-muted">
+                  {liveText.slice(-900)}
+                </pre>
               </div>
             )}
 
-            <div className="space-y-1">
-              {steps.map((step) => {
-                const visual = stepVisual[step.kind];
-                return (
-                  <div
-                    key={step.id}
-                    className="flex items-start gap-2 rounded-md px-1 py-1 text-[11px] leading-snug"
-                  >
-                    <Icon
-                      name={visual.icon}
-                      className={`mt-0.5 h-3 w-3 shrink-0 ${visual.tone}`}
-                    />
-                    <div className="min-w-0 flex-1">
-                      <p className="break-words text-fg/85">{step.summary}</p>
-                      {step.path && (
-                        <p className="truncate font-mono text-[10px] text-muted/70">{step.path}</p>
-                      )}
-                      {step.kind === "error" && step.detail && (
-                        <details className="mt-0.5">
-                          <summary className="cursor-pointer text-[10px] text-muted/70">
-                            details
-                          </summary>
-                          <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap rounded border border-line bg-shell p-1.5 font-mono text-[10px] text-muted">
-                            {step.detail}
-                          </pre>
-                        </details>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
+            {active && !awaitingPlan && !liveText && !reconnecting && (
+              <p className="flex items-center gap-1.5 px-1 py-1 text-[12px] text-muted">
+                <Spinner className="h-3 w-3" />
+                {run.status === "Queued" ? "Waiting to start…" : "Waiting for the model…"}
+              </p>
+            )}
 
-              {active && liveText && (
-                <div className="rounded-md border border-line/70 bg-shell/70 px-2 py-1.5">
-                  <p className="mb-0.5 font-mono text-[9.5px] uppercase tracking-[0.14em] text-muted/60">
-                    model output
-                  </p>
-                  <pre className="max-h-28 overflow-hidden whitespace-pre-wrap break-words font-mono text-[10px] leading-relaxed text-muted">
-                    {liveText.slice(-900)}
-                  </pre>
-                </div>
-              )}
-
-              {active && !liveText && (
-                <p className="flex items-center gap-1.5 px-1 py-1 text-[11px] text-muted/70">
-                  <Spinner className="h-3 w-3" /> Waiting for the model…
-                </p>
-              )}
-
-              <div ref={bottomRef} />
-            </div>
-
-            {active && (
-              <button
-                type="button"
-                onClick={() => void onCancel()}
-                disabled={busy}
-                className={`${btn.danger} w-full justify-center`}
-              >
-                <Icon name="stop" className="h-3.5 w-3.5" />
-                Stop run
+            {active && !awaitingPlan && (
+              <button type="button" onClick={onStop} disabled={stopping} className={`${btn.danger} w-full`}>
+                {stopping ? <Spinner /> : <Icon name="stop" className="h-3.5 w-3.5" />}
+                {stopping ? "Stopping…" : "Stop run"}
               </button>
             )}
 
             {!active && (
               <button type="button" onClick={onClearRun} className={`${btn.ghost} w-full`}>
                 <Icon name="plus" className="h-3.5 w-3.5" />
-                Start another run
+                New task
               </button>
             )}
           </div>
@@ -388,8 +300,9 @@ export default function AgentPanel({
           <div className="border-t border-line pt-2">
             <button
               type="button"
+              aria-expanded={historyOpen}
               onClick={() => setHistoryOpen((value) => !value)}
-              className="flex w-full items-center justify-between gap-2 rounded-md px-1 py-1 text-[10.5px] font-medium uppercase tracking-[0.12em] text-muted transition-colors hover:text-fg"
+              className="flex w-full items-center justify-between gap-2 rounded-md px-1 py-1.5 text-[11px] font-medium uppercase tracking-[0.1em] text-muted transition-colors hover:text-fg"
             >
               <span className="flex items-center gap-1.5">
                 <Icon name="history" className="h-3 w-3" />
@@ -402,28 +315,55 @@ export default function AgentPanel({
             </button>
 
             {historyOpen && (
-              <div className="mt-1 space-y-1">
-                {runs.slice(0, 8).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => onSelectRun(item.id)}
-                    className={`flex w-full items-center gap-2 rounded-md px-1.5 py-1 text-left text-[11px] transition-colors hover:bg-raised ${
-                      item.id === run?.id ? "bg-raised" : ""
-                    }`}
-                  >
-                    <Badge tone={statusTone(item.status)}>{item.status}</Badge>
-                    <span className="min-w-0 flex-1 truncate text-muted">{item.prompt}</span>
-                    <span className="shrink-0 font-mono text-[9.5px] text-muted/60">
-                      {relativeTime(item.createdAt)}
-                    </span>
-                  </button>
+              <ul className="mt-1 space-y-1">
+                {runs.map((item) => (
+                  <li key={item.id}>
+                    <button
+                      type="button"
+                      onClick={() => onSelectRun(item.id)}
+                      aria-current={item.id === run?.id ? "true" : undefined}
+                      title={item.prompt}
+                      className={`flex w-full items-center gap-2 rounded-md px-1.5 py-1.5 text-left text-[12px] transition-colors hover:bg-raised ${
+                        item.id === run?.id ? "bg-raised" : ""
+                      }`}
+                    >
+                      <Badge tone={statusVisual[item.status].tone}>{statusVisual[item.status].label}</Badge>
+                      <span className="min-w-0 flex-1 truncate text-fg/90">{item.prompt}</span>
+                      <span className="shrink-0 font-mono text-[11px] text-muted">
+                        {relativeTime(item.createdAt)}
+                      </span>
+                    </button>
+                  </li>
                 ))}
-              </div>
+              </ul>
             )}
           </div>
         )}
       </div>
     </aside>
+  );
+}
+
+function Step({ step }: { step: WorkspaceStep }) {
+  const visual = stepVisual[step.kind] ?? stepVisual.note;
+  return (
+    <li className="flex items-start gap-2 px-1 py-1 text-[12px] leading-snug">
+      <Icon name={visual.icon} className={`mt-0.5 h-3 w-3 shrink-0 ${visual.tone}`} />
+      <div className="min-w-0 flex-1">
+        <p className="line-clamp-6 text-fg/90 [overflow-wrap:anywhere]">
+          {step.kind === "error" && <span className="sr-only">Problem: </span>}
+          {step.summary}
+        </p>
+        {step.path && <p className="truncate font-mono text-[11px] text-muted">{step.path}</p>}
+        {step.kind === "error" && step.detail && (
+          <details className="mt-0.5">
+            <summary className="cursor-pointer text-[11.5px] text-muted">Details</summary>
+            <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap rounded border border-line bg-shell p-1.5 font-mono text-[11px] text-muted">
+              {step.detail}
+            </pre>
+          </details>
+        )}
+      </div>
+    </li>
   );
 }
