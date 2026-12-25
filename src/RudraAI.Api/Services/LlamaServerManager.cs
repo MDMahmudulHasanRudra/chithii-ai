@@ -1,5 +1,9 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using RudraAI.Api.Data;
@@ -125,6 +129,10 @@ public sealed record InferenceStatus(
 /// Owns the llama-server child process: start, stop, switch models, and keep the last
 /// lines of its log for the monitoring UI. Only one model is resident at a time.
 /// </summary>
+/// <remarks>
+/// _gate is held for a whole load, unload or crash clean-up, so only one of them changes the
+/// process at a time. _sync guards the fields below for the short reads done by other threads.
+/// </remarks>
 public sealed class LlamaServerManager(
     IOptions<InferenceOptions> options,
     IServiceScopeFactory scopes,
@@ -133,109 +141,91 @@ public sealed class LlamaServerManager(
 {
     private readonly InferenceOptions _options = options.Value;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly Lock _sync = new();
     private readonly LinkedList<string> _log = new();
     private Process? _process;
-    private volatile bool _ready;
+    private bool _ready;
+    private string? _lastError;
     private InferenceStatus _status = InferenceStatus.Stopped(options.Value.Port);
+
+    /// <summary>Replaced in tests, which must not start a real llama-server.</summary>
+    internal Func<ProcessStartInfo, Process?> StartProcess { get; set; } = Process.Start;
 
     public InferenceStatus Status
     {
         get
         {
-            lock (_log)
+            lock (_sync)
             {
-                return _status with { Running = _process is { HasExited: false }, Ready = _ready };
+                return _process is { HasExited: false }
+                    ? _status with { Ready = _ready, LastError = _lastError }
+                    : InferenceStatus.Stopped(_options.Port, _lastError);
             }
         }
     }
 
     public IReadOnlyList<string> RecentLog()
     {
-        lock (_log)
+        lock (_sync)
         {
             return _log.ToList();
         }
     }
 
-    public async Task<InferenceStatus> LoadAsync(ModelRecord model, CancellationToken ct)
+    /// <summary>
+    /// Stops the current model and loads this one. Returns once it answers requests; a load that
+    /// fails or is cancelled stops the process it started and is reported in <see cref="Status"/>.
+    /// </summary>
+    /// <param name="onlyIfIdle">Leave a model that is already running alone and return its status.</param>
+    public async Task<InferenceStatus> LoadAsync(ModelRecord model, CancellationToken ct, bool onlyIfIdle = false)
+    {
+        AppSettings settings;
+        using (var scope = scopes.CreateScope())
+            settings = await scope.ServiceProvider.GetRequiredService<SettingsService>().GetAsync(ct);
+
+        return await LoadAsync(model, settings, onlyIfIdle, ct);
+    }
+
+    internal async Task<InferenceStatus> LoadAsync(ModelRecord model, AppSettings settings, bool onlyIfIdle, CancellationToken ct)
     {
         await _gate.WaitAsync(ct);
         try
         {
-            await StopInternalAsync();
+            if (onlyIfIdle && Status.Running)
+                return Status;
 
-            using var scope = scopes.CreateScope();
-            var settings = await scope.ServiceProvider.GetRequiredService<SettingsService>().GetAsync(ct);
-
+            // Checked before the stop, so a bad choice does not take down the model in use.
             if (!File.Exists(model.FilePath))
-                throw new FileNotFoundException($"Model file not found: {model.FilePath}");
+                throw new FileNotFoundException($"The file for {model.DisplayName} is missing. Rescan the models folder.");
 
-            var psi = new ProcessStartInfo
-            {
-                FileName = _options.ServerBinary,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true
-            };
-
-            psi.ArgumentList.Add("--model");
-            psi.ArgumentList.Add(model.FilePath);
-            psi.ArgumentList.Add("--host");
-            psi.ArgumentList.Add(_options.Host);
-            psi.ArgumentList.Add("--port");
-            psi.ArgumentList.Add(_options.Port.ToString());
-            psi.ArgumentList.Add("--ctx-size");
-            psi.ArgumentList.Add(settings.ContextSize.ToString());
-            psi.ArgumentList.Add("--n-gpu-layers");
-            psi.ArgumentList.Add(settings.GpuLayers.ToString());
-            psi.ArgumentList.Add("--threads");
-            psi.ArgumentList.Add(settings.Threads.ToString());
-            psi.ArgumentList.Add("--alias");
-            psi.ArgumentList.Add(model.Slug);
-
-            AppendLog($"starting: {_options.ServerBinary} {string.Join(' ', psi.ArgumentList)}");
+            await StopInternalAsync();
+            await EnsurePortIsFreeAsync(ct);
 
             try
             {
-                _process = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start llama-server.");
+                var process = StartServer(model, settings);
+                await WaitForServerAsync(process, model, ct);
             }
-            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+            catch
             {
-                throw new InvalidOperationException(
-                    $"Could not start '{_options.ServerBinary}'. Check Inference:ServerBinary. Details: {ex.Message}", ex);
-            }
-
-            _process.OutputDataReceived += (_, e) => { if (e.Data is not null) AppendLog(e.Data); };
-            _process.ErrorDataReceived += (_, e) => { if (e.Data is not null) AppendLog(e.Data); };
-            _process.BeginOutputReadLine();
-            _process.BeginErrorReadLine();
-            _process.EnableRaisingEvents = true;
-            _process.Exited += (_, _) =>
-            {
-                _ready = false;
-                AppendLog("llama-server exited");
-                lock (_log) { _status = InferenceStatus.Stopped(_options.Port); }
-            };
-
-            _status = new InferenceStatus(true, model.Slug, model.Id, _options.Port, _process.Id, DateTimeOffset.UtcNow);
-
-            var client = httpFactory.CreateClient("llama");
-            var deadline = DateTimeOffset.UtcNow.AddSeconds(_options.StartupTimeoutSeconds);
-            while (DateTimeOffset.UtcNow < deadline)
-            {
-                await Task.Delay(700, ct);
-                if (_process.HasExited)
-                    throw new InvalidOperationException($"llama-server exited with code {_process.ExitCode}. See the log for details.");
-                if (await client.GetAsync("/health", ct) is { IsSuccessStatusCode: true })
-                {
-                    _ready = true;
-                    return Status;
-                }
+                await StopInternalAsync();
+                throw;
             }
 
-            await StopInternalAsync();
-            throw new TimeoutException($"llama-server did not become ready within {_options.StartupTimeoutSeconds}s.");
+            lock (_sync)
+            {
+                _ready = true;
+                _lastError = null;
+            }
+
+            return Status;
+        }
+        catch (Exception ex)
+        {
+            var message = ex is OperationCanceledException ? $"Loading {model.DisplayName} was cancelled." : ex.Message;
+            AppendLog($"load failed: {message}");
+            lock (_sync) { _lastError = message; }
+            throw;
         }
         finally
         {
@@ -255,12 +245,8 @@ public sealed class LlamaServerManager(
         await _gate.WaitAsync(ct);
         try
         {
-            if (_ready && _process is { HasExited: false })
-                return;
-
-            throw new InvalidOperationException(_process is null
-                ? "No model is loaded. Open Models and load one first."
-                : "The model is still loading. Try again in a moment.");
+            if (!Status.Ready)
+                throw new InvalidOperationException("No model is loaded. Open Models and load one first.");
         }
         finally
         {
@@ -274,6 +260,7 @@ public sealed class LlamaServerManager(
         try
         {
             await StopInternalAsync();
+            lock (_sync) { _lastError = null; }
             return Status;
         }
         finally
@@ -282,18 +269,217 @@ public sealed class LlamaServerManager(
         }
     }
 
+    internal static IReadOnlyList<string> BuildArguments(InferenceOptions options, AppSettings settings, ModelRecord model)
+    {
+        static string Number(int value) => value.ToString(CultureInfo.InvariantCulture);
+
+        return
+        [
+            "--model", model.FilePath,
+            "--host", options.Host,
+            "--port", Number(options.Port),
+            "--ctx-size", Number(settings.ContextSize),
+            "--n-gpu-layers", Number(settings.GpuLayers),
+            "--threads", Number(settings.Threads),
+            "--parallel", Number(options.Parallel),
+            "--cache-ram", Number(options.CacheRamMb),
+            // Sliding-window models (Gemma 3) save a copy of their window on every turn, outside the
+            // --cache-ram limit. The default of 32 copies can outgrow the model itself.
+            "--ctx-checkpoints", "3",
+            "--alias", model.Slug
+        ];
+    }
+
+    /// <summary>True when a listener on this machine would clash with ours, or answer in its place.</summary>
+    internal static bool IsPortTaken(IEnumerable<IPEndPoint> listeners, string host, int port)
+    {
+        static bool IsAny(IPAddress address) => address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any);
+
+        var ours = IPAddress.TryParse(host, out var parsed) ? parsed : IPAddress.Loopback;
+        return listeners.Any(l => l.Port == port && (l.Address.Equals(ours) || IsAny(l.Address) || IsAny(ours)));
+    }
+
+    /// <summary>Turns an exit code and the server's own log into one sentence for the console.</summary>
+    internal static string DescribeExit(string modelName, int exitCode, IEnumerable<string> log)
+    {
+        // The buffer also holds earlier runs: look only at the lines since the last start.
+        var lines = log.Reverse().TakeWhile(l => !l.StartsWith(StartMarker, StringComparison.Ordinal)).ToList();
+        bool Logged(params string[] phrases) =>
+            lines.Any(l => phrases.Any(p => l.Contains(p, StringComparison.OrdinalIgnoreCase)));
+
+        // 137 is what Linux reports when it kills a process to free memory.
+        if (exitCode == 137 || Logged("failed to allocate", "unable to allocate", "out of memory", "not enough memory", "bad_alloc", "ErrorOutOf"))
+            return $"Not enough memory for {modelName}. Try a smaller model or a smaller context size.";
+
+        if (Logged("unknown model architecture", "invalid magic", "is not within the file bounds"))
+            return $"{modelName} is damaged or not supported by this version of llama.cpp.";
+
+        return $"llama-server stopped while running {modelName} (exit code {exitCode}). See the log for details.";
+    }
+
+    private const string StartMarker = "starting: ";
+
+    private async Task EnsurePortIsFreeAsync(CancellationToken ct)
+    {
+        // The server we just stopped can hold the port for a moment. One left over from an earlier
+        // run keeps it, and would answer our health checks with the wrong model.
+        for (var attempt = 0; IsPortTaken(IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners(), _options.Host, _options.Port); attempt++)
+        {
+            if (attempt == 10)
+                throw new InvalidOperationException(
+                    $"Port {_options.Port} is already in use, probably by a llama-server left over from an earlier run. Close it and try again.");
+
+            await Task.Delay(200, ct);
+        }
+    }
+
+    private Process StartServer(ModelRecord model, AppSettings settings)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = _options.ServerBinary,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+
+        foreach (var argument in BuildArguments(_options, settings, model))
+            psi.ArgumentList.Add(argument);
+
+        AppendLog($"{StartMarker}{_options.ServerBinary} {string.Join(' ', psi.ArgumentList)}");
+
+        Process process;
+        try
+        {
+            process = StartProcess(psi) ?? throw new InvalidOperationException("The process did not start.");
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            // The details name the full path, so they go to the log and not into the message.
+            AppendLog(ex.Message);
+            throw new InvalidOperationException("Could not start llama-server. Check the Inference:ServerBinary setting.", ex);
+        }
+
+        lock (_sync)
+        {
+            _process = process;
+            _status = new InferenceStatus(true, model.Slug, model.Id, _options.Port, process.Id, DateTimeOffset.UtcNow);
+        }
+
+        process.OutputDataReceived += (_, e) => { if (e.Data is not null) AppendLog(e.Data); };
+        process.ErrorDataReceived += (_, e) => { if (e.Data is not null) AppendLog(e.Data); };
+        process.Exited += (_, _) => _ = OnExitedAsync(process, model.DisplayName);
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+        process.EnableRaisingEvents = true;
+        return process;
+    }
+
+    private async Task WaitForServerAsync(Process process, ModelRecord model, CancellationToken ct)
+    {
+        var client = new LlamaClient(httpFactory.CreateClient("llama"));
+        var waited = Stopwatch.StartNew();
+        while (waited.Elapsed < TimeSpan.FromSeconds(_options.StartupTimeoutSeconds))
+        {
+            // Small models are ready within seconds; large ones do not need checking that often.
+            await Task.Delay(waited.Elapsed < TimeSpan.FromSeconds(10) ? 200 : 1000, ct);
+
+            var serving = !process.HasExited && await IsServingAsync(client, model.Slug, ct);
+            if (process.HasExited)
+            {
+                await DrainOutputAsync(process);
+                throw new InvalidOperationException(DescribeExit(model.DisplayName, process.ExitCode, RecentLog()));
+            }
+
+            if (serving)
+                return;
+        }
+
+        throw new TimeoutException($"{model.DisplayName} was not ready within {_options.StartupTimeoutSeconds} seconds.");
+    }
+
+    /// <summary>True once the server is healthy and serves our model. Throws if it serves another one.</summary>
+    private async Task<bool> IsServingAsync(LlamaClient client, string slug, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(5));
+
+        IReadOnlyList<string> served;
+        try
+        {
+            if (!await client.IsHealthyAsync(timeout.Token))
+                return false;
+
+            served = await client.GetModelIdsAsync(timeout.Token);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException
+                                   || (ex is OperationCanceledException && !ct.IsCancellationRequested))
+        {
+            return false;
+        }
+
+        return served.Contains(slug)
+            ? true
+            : throw new InvalidOperationException($"Another server is answering on port {_options.Port}. Close it and try again.");
+    }
+
+    /// <summary>Reports a server that died on its own. Runs after any load or unload in progress.</summary>
+    private async Task OnExitedAsync(Process process, string modelName)
+    {
+        await _gate.WaitAsync();
+        try
+        {
+            // An unload, a failed load or a switch already dealt with this process.
+            if (!ReferenceEquals(_process, process))
+                return;
+
+            await DrainOutputAsync(process);
+            var message = DescribeExit(modelName, process.ExitCode, RecentLog());
+            logger.LogWarning("{Message}", message);
+            lock (_sync) { _lastError = message; }
+            await StopInternalAsync();
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>Waits briefly for the last log lines, which usually say why the process exited.</summary>
+    private static async Task DrainOutputAsync(Process process)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        try
+        {
+            await process.WaitForExitAsync(timeout.Token);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    /// <summary>Stops the current process, if any. The caller holds the gate and decides about the last error.</summary>
     private async Task StopInternalAsync()
     {
-        _ready = false;
-        if (_process is null)
+        Process? process;
+        lock (_sync)
+        {
+            process = _process;
+            _process = null;
+            _ready = false;
+        }
+
+        if (process is null)
             return;
 
         try
         {
-            if (!_process.HasExited)
+            if (!process.HasExited)
             {
-                _process.Kill(entireProcessTree: true);
-                await _process.WaitForExitAsync(new CancellationTokenSource(TimeSpan.FromSeconds(15)).Token);
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                process.Kill(entireProcessTree: true);
+                await process.WaitForExitAsync(timeout.Token);
             }
         }
         catch (Exception ex) when (ex is InvalidOperationException or OperationCanceledException or System.ComponentModel.Win32Exception)
@@ -302,18 +488,15 @@ public sealed class LlamaServerManager(
         }
         finally
         {
-            _ready = false;
-            _process.Dispose();
-            _process = null;
+            process.Dispose();
             AppendLog("llama-server stopped");
-            lock (_log) { _status = InferenceStatus.Stopped(_options.Port); }
         }
     }
 
     private void AppendLog(string line)
     {
         logger.LogDebug("{Line}", line);
-        lock (_log)
+        lock (_sync)
         {
             _log.AddLast(line);
             while (_log.Count > 400)
@@ -321,9 +504,6 @@ public sealed class LlamaServerManager(
         }
     }
 
-    public async ValueTask DisposeAsync()
-    {
-        await UnloadAsync();
-        _gate.Dispose();
-    }
+    // The gate is not disposed: the exit handler of the process stopped here may still wait on it.
+    public async ValueTask DisposeAsync() => await UnloadAsync();
 }

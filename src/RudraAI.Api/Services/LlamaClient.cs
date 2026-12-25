@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 
 namespace RudraAI.Api.Services;
 
@@ -14,13 +15,71 @@ public sealed class CompletionRequest
     public required IReadOnlyList<ChatTurn> Messages { get; init; }
     public double Temperature { get; init; } = 0.7;
     public int MaxTokens { get; init; } = 512;
-    public double TopP { get; init; } = 0.95;
     public bool EnableThinking { get; init; }
+
+    // Only the values that are set are sent; llama-server uses its own defaults for the others.
+    public double? TopP { get; init; }
+    public int? TopK { get; init; }
+    public double? MinP { get; init; }
+    public double? PresencePenalty { get; init; }
+    public double? FrequencyPenalty { get; init; }
+    public double? RepeatPenalty { get; init; }
+    public IReadOnlyList<string>? Stop { get; init; }
 }
 
-public sealed record CompletionResult(string Content, string? Reasoning, int PromptTokens, int CompletionTokens, string FinishReason = "stop");
+public sealed record SamplingProfile(double Temperature, double TopP, int TopK, double MinP);
 
-public sealed record StreamDelta(string? Text, string? Reasoning, int? PromptTokens = null, int? CompletionTokens = null, string? FinishReason = null);
+/// <summary>Sampling values recommended by the publishers of the model families this app is used with.</summary>
+public static partial class SamplingDefaults
+{
+    /// <summary>Returns null for a model we have no recommendation for.</summary>
+    public static SamplingProfile? For(string modelSlug, bool thinking)
+    {
+        if (Qwen3().IsMatch(modelSlug))
+        {
+            return thinking
+                ? new SamplingProfile(Temperature: 0.6, TopP: 0.95, TopK: 20, MinP: 0)
+                : new SamplingProfile(Temperature: 0.7, TopP: 0.8, TopK: 20, MinP: 0);
+        }
+
+        return Gemma3().IsMatch(modelSlug)
+            ? new SamplingProfile(Temperature: 1.0, TopP: 0.95, TopK: 64, MinP: 0)
+            : null;
+    }
+
+    // "qwen3-0.6b" but not "qwen3.5-..." or "qwen30b".
+    [GeneratedRegex(@"qwen[-_]?3(?!\.?\d)", RegexOptions.IgnoreCase)]
+    private static partial Regex Qwen3();
+
+    [GeneratedRegex(@"gemma[-_]?3(?!\.?\d)", RegexOptions.IgnoreCase)]
+    private static partial Regex Gemma3();
+}
+
+/// <summary>Speed measured by llama-server. PromptTokens excludes the CachedTokens it did not have to process again.</summary>
+public sealed record InferenceTimings(
+    int CachedTokens,
+    int PromptTokens,
+    double PromptMs,
+    double PromptPerSecond,
+    int CompletionTokens,
+    double CompletionMs,
+    double CompletionPerSecond);
+
+public sealed record CompletionResult(
+    string Content,
+    string? Reasoning,
+    int PromptTokens,
+    int CompletionTokens,
+    string FinishReason = "stop",
+    InferenceTimings? Timings = null);
+
+public sealed record StreamDelta(
+    string? Text,
+    string? Reasoning,
+    int? PromptTokens = null,
+    int? CompletionTokens = null,
+    string? FinishReason = null,
+    InferenceTimings? Timings = null);
 
 /// <summary>HTTP client for the local llama.cpp server (OpenAI-compatible surface).</summary>
 public sealed class LlamaClient(HttpClient http)
@@ -41,7 +100,7 @@ public sealed class LlamaClient(HttpClient http)
             using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
             return doc.RootElement.TryGetProperty("status", out var status) && status.GetString() == "ok";
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException)
         {
             return false;
         }
@@ -73,23 +132,16 @@ public sealed class LlamaClient(HttpClient http)
         var choice = doc.RootElement.GetProperty("choices")[0];
         var message = choice.GetProperty("message");
 
-        var content = message.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String
-            ? c.GetString() ?? string.Empty
-            : string.Empty;
-        var reasoning = message.TryGetProperty("reasoning_content", out var r) && r.ValueKind == JsonValueKind.String
-            ? r.GetString()
-            : null;
-
-        var promptTokens = 0;
-        var completionTokens = 0;
-        if (doc.RootElement.TryGetProperty("usage", out var usage))
-        {
-            promptTokens = usage.TryGetProperty("prompt_tokens", out var pt) ? pt.GetInt32() : 0;
-            completionTokens = usage.TryGetProperty("completion_tokens", out var ctk) ? ctk.GetInt32() : 0;
-        }
+        var (promptTokens, completionTokens, timings) = ReadCounts(doc.RootElement);
 
         // "length" means the answer was cut off. Callers rely on it to avoid using half an answer.
-        return new CompletionResult(content, reasoning, promptTokens, completionTokens, FinishReasonOf(choice) ?? "stop");
+        return new CompletionResult(
+            StringOf(message, "content") ?? string.Empty,
+            StringOf(message, "reasoning_content"),
+            promptTokens ?? 0,
+            completionTokens ?? 0,
+            StringOf(choice, "finish_reason") ?? "stop",
+            timings);
     }
 
     /// <summary>Streams deltas from llama-server, exposing text and reasoning separately.</summary>
@@ -112,12 +164,26 @@ public sealed class LlamaClient(HttpClient http)
         await using var stream = await response.Content.ReadAsStreamAsync(ct);
         using var reader = new StreamReader(stream);
 
+        var finished = false;
         while (true)
         {
-            ct.ThrowIfCancellationRequested();
-            var line = await reader.ReadLineAsync(ct);
+            string? line;
+            try
+            {
+                line = await reader.ReadLineAsync(ct);
+            }
+            catch (IOException)
+            {
+                line = null; // the connection broke: llama-server crashed or was stopped
+            }
+
             if (line is null)
+            {
+                // Without a finish reason this is half an answer, which must not pass for a whole one.
+                if (!finished)
+                    throw new LlamaException(502, "The model stopped before it finished the answer.");
                 yield break;
+            }
 
             if (string.IsNullOrWhiteSpace(line) || !line.StartsWith("data:", StringComparison.Ordinal))
                 continue;
@@ -128,51 +194,92 @@ public sealed class LlamaClient(HttpClient http)
             if (data == "[DONE]")
                 yield break;
 
-            StreamDelta? delta = null;
-            try
-            {
-                using var doc = JsonDocument.Parse(data);
-
-                int? promptTokens = null;
-                int? completionTokens = null;
-                if (doc.RootElement.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
-                {
-                    promptTokens = usage.TryGetProperty("prompt_tokens", out var pt) && pt.ValueKind == JsonValueKind.Number ? pt.GetInt32() : null;
-                    completionTokens = usage.TryGetProperty("completion_tokens", out var ctk) && ctk.ValueKind == JsonValueKind.Number ? ctk.GetInt32() : null;
-                }
-
-                if (doc.RootElement.TryGetProperty("choices", out var choices) && choices.GetArrayLength() > 0
-                    && choices[0].TryGetProperty("delta", out var d))
-                {
-                    var text = d.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : null;
-                    var reasoning = d.TryGetProperty("reasoning_content", out var r) && r.ValueKind == JsonValueKind.String ? r.GetString() : null;
-
-                    var finish = FinishReasonOf(choices[0]);
-
-                    if (text is not null || reasoning is not null || finish is not null)
-                        delta = new StreamDelta(text, reasoning, promptTokens, completionTokens, finish);
-                }
-                else if (promptTokens is not null || completionTokens is not null)
-                {
-                    delta = new StreamDelta(null, null, promptTokens, completionTokens);
-                }
-            }
-            catch (JsonException)
-            {
+            var delta = ParseChunk(data);
+            if (delta is null)
                 continue;
-            }
 
-            if (delta is not null)
-                yield return delta;
+            finished |= delta.FinishReason is not null;
+            yield return delta;
         }
-
-        // llama.cpp sends final usage with the last chunk in some builds; nothing to emit here.
     }
 
-    private static string? FinishReasonOf(JsonElement choice) =>
-        choice.TryGetProperty("finish_reason", out var reason) && reason.ValueKind == JsonValueKind.String ? reason.GetString() : null;
+    /// <summary>
+    /// Reads one stream event. Returns null when it holds nothing of interest, and throws when
+    /// it is an error: llama-server reports a failure halfway through an answer that way.
+    /// </summary>
+    internal static StreamDelta? ParseChunk(string data)
+    {
+        JsonDocument doc;
+        try
+        {
+            doc = JsonDocument.Parse(data);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
 
-    private static JsonObject BuildPayload(CompletionRequest request, bool stream)
+        using (doc)
+        {
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return null;
+
+            if (root.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.Null)
+                throw new LlamaException((int)(NumberOf(error, "code") ?? 500), data);
+
+            string? text = null, reasoning = null, finish = null;
+            if (root.TryGetProperty("choices", out var choices) && choices.ValueKind == JsonValueKind.Array && choices.GetArrayLength() > 0)
+            {
+                finish = StringOf(choices[0], "finish_reason");
+                if (choices[0].TryGetProperty("delta", out var delta))
+                {
+                    text = StringOf(delta, "content");
+                    reasoning = StringOf(delta, "reasoning_content");
+                }
+            }
+
+            var (promptTokens, completionTokens, timings) = ReadCounts(root);
+            return text is null && reasoning is null && finish is null && promptTokens is null && completionTokens is null
+                ? null
+                : new StreamDelta(text, reasoning, promptTokens, completionTokens, finish, timings);
+        }
+    }
+
+    /// <summary>Token counts from "usage", or from llama.cpp's own "timings" when usage is missing.</summary>
+    private static (int? Prompt, int? Completion, InferenceTimings? Timings) ReadCounts(JsonElement root)
+    {
+        InferenceTimings? timings = null;
+        if (root.TryGetProperty("timings", out var t) && t.ValueKind == JsonValueKind.Object)
+        {
+            timings = new InferenceTimings(
+                (int)(NumberOf(t, "cache_n") ?? 0),
+                (int)(NumberOf(t, "prompt_n") ?? 0),
+                NumberOf(t, "prompt_ms") ?? 0,
+                NumberOf(t, "prompt_per_second") ?? 0,
+                (int)(NumberOf(t, "predicted_n") ?? 0),
+                NumberOf(t, "predicted_ms") ?? 0,
+                NumberOf(t, "predicted_per_second") ?? 0);
+        }
+
+        root.TryGetProperty("usage", out var usage);
+        return (
+            (int?)NumberOf(usage, "prompt_tokens") ?? timings?.CachedTokens + timings?.PromptTokens,
+            (int?)NumberOf(usage, "completion_tokens") ?? timings?.CompletionTokens,
+            timings);
+    }
+
+    private static string? StringOf(JsonElement element, string name) =>
+        element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString()
+            : null;
+
+    private static double? NumberOf(JsonElement element, string name) =>
+        element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number
+            ? value.GetDouble()
+            : null;
+
+    internal static JsonObject BuildPayload(CompletionRequest request, bool stream)
     {
         var messages = new JsonArray();
         foreach (var turn in request.Messages)
@@ -190,9 +297,24 @@ public sealed class LlamaClient(HttpClient http)
             ["messages"] = messages,
             ["stream"] = stream,
             ["temperature"] = request.Temperature,
-            ["max_tokens"] = request.MaxTokens,
-            ["top_p"] = request.TopP
+            ["max_tokens"] = request.MaxTokens
         };
+
+        void AddIfSet(string name, JsonNode? value)
+        {
+            if (value is not null)
+                payload[name] = value;
+        }
+
+        AddIfSet("top_p", request.TopP);
+        AddIfSet("top_k", request.TopK);
+        AddIfSet("min_p", request.MinP);
+        AddIfSet("presence_penalty", request.PresencePenalty);
+        AddIfSet("frequency_penalty", request.FrequencyPenalty);
+        AddIfSet("repeat_penalty", request.RepeatPenalty);
+
+        if (request.Stop is { Count: > 0 })
+            payload["stop"] = new JsonArray([.. request.Stop.Select(s => (JsonNode)s)]);
 
         if (!request.EnableThinking)
             payload["chat_template_kwargs"] = new JsonObject { ["enable_thinking"] = false };
@@ -205,9 +327,22 @@ public sealed class LlamaClient(HttpClient http)
 }
 
 public sealed class LlamaException(int statusCode, string body)
-    : Exception($"llama.cpp returned {statusCode}: {Truncate(body)}")
+    : Exception($"llama.cpp returned {statusCode}: {Truncate(MessageOf(body))}")
 {
     public int StatusCode { get; } = statusCode;
 
     private static string Truncate(string value) => value.Length <= 500 ? value : value[..500];
+
+    /// <summary>llama-server answers {"error":{"message":"..."}}; people should see only the message.</summary>
+    private static string MessageOf(string body)
+    {
+        try
+        {
+            return JsonNode.Parse(body)?["error"]?["message"]?.GetValue<string>() ?? body;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            return body;
+        }
+    }
 }
