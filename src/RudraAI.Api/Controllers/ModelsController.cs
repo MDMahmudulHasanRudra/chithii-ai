@@ -23,7 +23,8 @@ public sealed record ModelDto(
 public class ModelsController(
     RudraDbContext db,
     ModelRegistryService registry,
-    LlamaServerManager manager) : ControllerBase
+    LlamaServerManager manager,
+    IHostApplicationLifetime lifetime) : ControllerBase
 {
     [HttpGet]
     public async Task<IActionResult> List(CancellationToken ct)
@@ -49,14 +50,19 @@ public class ModelsController(
 
         try
         {
-            var status = await manager.LoadAsync(model, ct);
+            // Not tied to the request: a load goes on when the browser leaves the page.
+            var status = await manager.LoadAsync(model, lifetime.ApplicationStopping);
             model.LastLoadedAt = DateTimeOffset.UtcNow;
-            await db.SaveChangesAsync(ct);
+            await db.SaveChangesAsync(CancellationToken.None);
             return Ok(new { message = $"Loaded {model.DisplayName}.", status });
         }
         catch (Exception ex) when (ex is InvalidOperationException or TimeoutException or FileNotFoundException)
         {
             return BadRequest(new { message = ex.Message });
+        }
+        catch (OperationCanceledException) when (lifetime.ApplicationStopping.IsCancellationRequested)
+        {
+            return StatusCode(503, new { message = "The server is shutting down." });
         }
     }
 

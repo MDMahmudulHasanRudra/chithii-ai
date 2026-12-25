@@ -1,11 +1,15 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using RudraAI.Api.Data;
+using RudraAI.Api.Entities;
 using RudraAI.Api.Options;
 
 namespace RudraAI.Api.Services;
 
-/// <summary>Loads the most recently used enabled model in the background on startup.</summary>
+/// <summary>
+/// Loads a model in the background on startup: the one used last, or the smallest one on the
+/// first start. When a load fails it tries the others, smallest first.
+/// </summary>
 public sealed class InferenceBootstrapService(
     IServiceScopeFactory scopes,
     LlamaServerManager manager,
@@ -23,17 +27,29 @@ public sealed class InferenceBootstrapService(
 
             using var scope = scopes.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<RudraDbContext>();
-            var model = await db.Models
-                .Where(m => m.IsEnabled)
-                .OrderByDescending(m => m.LastLoadedAt ?? DateTimeOffset.MinValue)
-                .ThenBy(m => m.SizeBytes)
-                .FirstOrDefaultAsync(stoppingToken);
+            var candidates = Candidates(await db.Models.ToListAsync(stoppingToken), File.Exists);
+            if (candidates.Count == 0)
+                logger.LogInformation("Auto-load skipped: no model file was found.");
 
-            if (model is null || manager.Status.Running)
+            foreach (var model in candidates)
+            {
+                try
+                {
+                    var status = await manager.LoadAsync(model, stoppingToken, onlyIfIdle: true);
+                    if (status.ModelId != model.Id)
+                        return; // someone loaded another model in the meantime
+                }
+                catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+                {
+                    logger.LogWarning(ex, "Auto-load of {Model} failed", model.DisplayName);
+                    continue;
+                }
+
+                model.LastLoadedAt = DateTimeOffset.UtcNow;
+                await db.SaveChangesAsync(CancellationToken.None);
+                logger.LogInformation("Auto-loaded model {Model}", model.DisplayName);
                 return;
-
-            await manager.LoadAsync(model, stoppingToken);
-            logger.LogInformation("Auto-loaded model {Model}", model.DisplayName);
+            }
         }
         catch (OperationCanceledException)
         {
@@ -43,5 +59,12 @@ public sealed class InferenceBootstrapService(
         {
             logger.LogWarning(ex, "Auto-load skipped; load a model from the Models page.");
         }
+    }
+
+    internal static IReadOnlyList<ModelRecord> Candidates(IEnumerable<ModelRecord> models, Func<string, bool> fileExists)
+    {
+        var usable = models.Where(m => m.IsEnabled && fileExists(m.FilePath)).OrderBy(m => m.SizeBytes).ToList();
+        var lastUsed = usable.Where(m => m.LastLoadedAt is not null).MaxBy(m => m.LastLoadedAt);
+        return lastUsed is null ? usable : [lastUsed, .. usable.Where(m => m != lastUsed)];
     }
 }
