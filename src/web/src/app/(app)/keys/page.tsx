@@ -38,8 +38,21 @@ export default function ApiKeysPage() {
   }, []);
 
   useEffect(() => {
-    load();
-  }, [load]);
+    let alive = true;
+    api<ApiKey[]>("/api/apikeys")
+      .then((list) => {
+        if (!alive) return;
+        setKeys(list);
+        setError(null);
+      })
+      .catch((err) => {
+        if (!alive) return;
+        setError(err instanceof Error ? err.message : "Failed to load keys");
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   async function create(event: React.FormEvent) {
     event.preventDefault();

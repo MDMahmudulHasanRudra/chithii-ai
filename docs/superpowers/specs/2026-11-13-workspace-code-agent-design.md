@@ -52,7 +52,7 @@ The user wants:
 
 | Area | Decision |
 |---|---|
-| Workspace root | `C:\Users\softifybd\Desktop\RudraProjects` on host, mounted at `/workspace` in the backend. Configurable via `WORKSPACE_HOST_PATH`. |
+| Workspace root | `C:\Users\you\Desktop\RudraProjects` on host, mounted at `/workspace` in the backend. Configurable via `WORKSPACE_HOST_PATH`. |
 | Agent protocol | Tagged text actions (`LIST`, `READ`, `WRITE`, `APPEND`, `MKDIR`, `MOVE`, `DELETE`, `SEARCH`, `PLAN`, `DONE`) parsed server-side. Works with Qwen3 and Gemma; no native tool calling. |
 | Build mode | Plan first → user approves → write files one by one → review/fix pass → `DONE`. |
 | Editor | CodeMirror 6 via `@uiw/react-codemirror`. |
@@ -104,13 +104,13 @@ environment:
 `.env`:
 
 ```
-WORKSPACE_HOST_PATH=C:/Users/softifybd/Desktop/RudraProjects
+WORKSPACE_HOST_PATH=C:/Users/you/Desktop/RudraProjects
 ```
 
 The folder is created on the host before first run if missing. Docker Desktop creates a missing bind-mount directory as root-owned on Linux; the README documents:
 
 ```powershell
-New-Item -ItemType Directory -Force C:\Users\softifybd\Desktop\RudraProjects
+New-Item -ItemType Directory -Force C:\Users\you\Desktop\RudraProjects
 ```
 
 "Select folder" is a server-side folder browser over this root, not a native OS dialog. The picker can create a new empty project folder. A project is any first-level folder (or a subfolder) under the root; the UI stores recent projects in `localStorage`, but every path is re-validated server-side.
@@ -484,7 +484,7 @@ A single light/dark CodeMirror theme matched to the existing palette; no Monaco.
 | Key | Default | Meaning |
 |---|---|---|
 | `Root` | `/workspace` | Container path for the workspace |
-| `DisplayRoot` | `C:\Users\softifybd\Desktop\RudraProjects` | Path shown in the UI |
+| `DisplayRoot` | `C:\Users\you\Desktop\RudraProjects` | Path shown in the UI |
 | `MaxFileBytes` | 1,048,576 | Max write size |
 | `MaxReadChars` | 200,000 | Max read size |
 | `MaxTreeEntries` | 2,000 | Tree cap |

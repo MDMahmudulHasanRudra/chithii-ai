@@ -330,10 +330,18 @@ public class WorkspaceController(
     private Guid? UserId
         => Guid.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out var id) ? id : null;
 
-    private static string ProjectOf(string relativePath, string? projectPath = null)
+    private string ProjectOf(string relativePath, string? projectPath = null)
     {
         if (!string.IsNullOrWhiteSpace(projectPath))
-            return projectPath.Replace('\\', '/').Trim().Trim('/');
+        {
+            var project = files.NormalizeProject(projectPath);
+            if (!relativePath.Equals(project, StringComparison.OrdinalIgnoreCase)
+                && !relativePath.StartsWith(project + "/", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new WorkspaceException(400, "The file path does not belong to the selected project.");
+            }
+            return project;
+        }
 
         var separator = relativePath.IndexOf('/');
         return separator < 0 ? relativePath : relativePath[..separator];

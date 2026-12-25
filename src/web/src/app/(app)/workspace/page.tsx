@@ -75,10 +75,12 @@ export default function WorkspacePage() {
   const activePathRef = useRef<string | null>(null);
   const expandedRef = useRef<Set<string>>(new Set());
 
-  projectRef.current = project;
-  tabsRef.current = tabs;
-  activePathRef.current = activePath;
-  expandedRef.current = expanded;
+  useEffect(() => {
+    projectRef.current = project;
+    tabsRef.current = tabs;
+    activePathRef.current = activePath;
+    expandedRef.current = expanded;
+  }, [project, tabs, activePath, expanded]);
 
   const loadTree = useCallback(async (path: string) => {
     setTreeLoading((current) => new Set(current).add(path));

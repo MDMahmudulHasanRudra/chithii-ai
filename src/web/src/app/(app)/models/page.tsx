@@ -43,10 +43,31 @@ export default function ModelsPage() {
   }, []);
 
   useEffect(() => {
-    refresh();
-    const timer = setInterval(refresh, 4000);
-    return () => clearInterval(timer);
-  }, [refresh]);
+    let alive = true;
+    const poll = () => {
+      Promise.all([
+        api<Model[]>("/api/models"),
+        api<{ status: InferenceStatus; log: string[] }>("/api/models/status"),
+      ])
+        .then(([list, health]) => {
+          if (!alive) return;
+          setModels(list);
+          setStatus(health.status);
+          setLog(health.log.slice(-14));
+          setError(null);
+        })
+        .catch((err) => {
+          if (!alive) return;
+          setError(err instanceof Error ? err.message : "Failed to load models");
+        });
+    };
+    poll();
+    const timer = setInterval(poll, 4000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, []);
 
   async function run(label: string, task: () => Promise<unknown>) {
     setBusy(label);

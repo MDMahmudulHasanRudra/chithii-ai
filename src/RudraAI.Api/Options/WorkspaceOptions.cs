@@ -10,7 +10,7 @@ public sealed class WorkspaceOptions
     public string Root { get; set; } = "/workspace";
 
     /// <summary>Host path shown in the UI (the container cannot see it directly).</summary>
-    public string DisplayRoot { get; set; } = @"C:\Users\softifybd\Desktop\RudraProjects";
+    public string DisplayRoot { get; set; } = "./workspace";
 
     public long MaxFileBytes { get; set; } = 1_048_576;
     public int MaxReadChars { get; set; } = 200_000;

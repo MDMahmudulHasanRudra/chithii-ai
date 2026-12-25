@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { API_BASE, api, relativeTime } from "@/lib/api";
 import type { ChatMessage, ChatSession, InferenceStatus } from "@/lib/types";
-import { Badge, Empty, ErrorNote, Icon, Spinner, btn, input } from "@/components/ui";
+import { Badge, ErrorNote, Icon, Spinner, btn, input } from "@/components/ui";
 
 type StreamEvent =
   | { type: "delta"; text: string }
@@ -37,7 +37,9 @@ export default function ChatPage() {
   const bottomRef = useRef<HTMLDivElement>(null);
   const activeRef = useRef<string | null>(null);
 
-  activeRef.current = activeId;
+  useEffect(() => {
+    activeRef.current = activeId;
+  }, [activeId]);
 
   const loadMessages = useCallback(async (sessionId: string) => {
     const data = await api<{ session: ChatSession; messages: ChatMessage[] }>(

@@ -42,11 +42,27 @@ export default function FolderPicker({
   }, []);
 
   useEffect(() => {
-    if (open) {
-      void browse(initialPath);
-      setNewName("");
-    }
-  }, [open, initialPath, browse]);
+    if (!open) return;
+    let alive = true;
+    api<WorkspaceEntry[]>(`/api/workspace/browse?path=${encodeURIComponent(initialPath)}`)
+      .then((entries) => {
+        if (!alive) return;
+        setCurrent(initialPath);
+        setDirectories(entries);
+        setError(null);
+        setNewName("");
+      })
+      .catch((err) => {
+        if (!alive) return;
+        setError(err instanceof Error ? err.message : "Could not open that folder.");
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [open, initialPath]);
 
   if (!open) return null;
 

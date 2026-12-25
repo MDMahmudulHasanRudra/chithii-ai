@@ -32,8 +32,21 @@ export default function UsagePage() {
   }, []);
 
   useEffect(() => {
-    load();
-  }, [load]);
+    let alive = true;
+    api<UsageLog[]>("/api/usage?take=200")
+      .then((list) => {
+        if (!alive) return;
+        setLogs(list);
+        setError(null);
+      })
+      .catch((err) => {
+        if (!alive) return;
+        setError(err instanceof Error ? err.message : "Failed to load usage");
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   async function clear() {
     if (!confirm("Delete all usage logs? This cannot be undone.")) return;

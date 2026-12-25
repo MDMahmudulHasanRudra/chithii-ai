@@ -31,7 +31,7 @@ ENV PATH="/opt/llama:${PATH}" \
 WORKDIR /app
 COPY --from=build /app ./
 
-RUN mkdir -p /models /app/logs
+RUN mkdir -p /models /app/logs /workspace
 
 EXPOSE 8080
 

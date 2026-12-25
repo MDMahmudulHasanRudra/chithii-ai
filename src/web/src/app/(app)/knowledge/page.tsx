@@ -39,8 +39,21 @@ export default function KnowledgePage() {
   }, []);
 
   useEffect(() => {
-    load();
-  }, [load]);
+    let alive = true;
+    api<KnowledgeDocument[]>("/api/knowledge")
+      .then((list) => {
+        if (!alive) return;
+        setDocuments(list);
+        setError(null);
+      })
+      .catch((err) => {
+        if (!alive) return;
+        setError(err instanceof Error ? err.message : "Failed to load documents");
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   async function addText(event: React.FormEvent) {
     event.preventDefault();

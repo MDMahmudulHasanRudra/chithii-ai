@@ -68,24 +68,45 @@ export default function AgentPanel({
 }) {
   const [prompt, setPrompt] = useState("");
   const [mode, setMode] = useState<"chat" | "build">("chat");
-  const [planFiles, setPlanFiles] = useState<WorkspacePlanItem[]>([]);
-  const [newPlanPath, setNewPlanPath] = useState("");
+  const planSourceKey = `${run?.id ?? ""}:${JSON.stringify(run?.plan ?? [])}`;
+  const [planDraft, setPlanDraft] = useState<{
+    key: string;
+    files: WorkspacePlanItem[];
+    newPath: string;
+  }>(() => ({ key: planSourceKey, files: run?.plan ?? [], newPath: "" }));
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [now, setNow] = useState(Date.now());
+  const [now, setNow] = useState(() => Date.now());
   const bottomRef = useRef<HTMLDivElement>(null);
+
+  const planFiles = planDraft.key === planSourceKey ? planDraft.files : (run?.plan ?? []);
+  const newPlanPath = planDraft.key === planSourceKey ? planDraft.newPath : "";
+
+  function setPlanFiles(updater: (current: WorkspacePlanItem[]) => WorkspacePlanItem[]) {
+    setPlanDraft((draft) => {
+      const base = draft.key === planSourceKey ? draft.files : (run?.plan ?? []);
+      const currentNewPath = draft.key === planSourceKey ? draft.newPath : "";
+      return { key: planSourceKey, files: updater(base), newPath: currentNewPath };
+    });
+  }
+
+  function setNewPlanPath(value: string) {
+    setPlanDraft((draft) => {
+      const base = draft.key === planSourceKey ? draft.files : (run?.plan ?? []);
+      return { key: planSourceKey, files: base, newPath: value };
+    });
+  }
 
   const active = run ? isRunActive(run.status) : false;
 
   useEffect(() => {
-    setPlanFiles(run?.plan ?? []);
-    setNewPlanPath("");
-  }, [run?.id, run?.plan]);
-
-  useEffect(() => {
     if (!active) return;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1_000);
-    return () => clearInterval(timer);
+    const tick = () => setNow(Date.now());
+    const immediate = setTimeout(tick, 0);
+    const timer = setInterval(tick, 1_000);
+    return () => {
+      clearTimeout(immediate);
+      clearInterval(timer);
+    };
   }, [active, run?.id]);
 
   useEffect(() => {

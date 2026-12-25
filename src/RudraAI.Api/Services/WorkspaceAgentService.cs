@@ -357,10 +357,9 @@ public sealed class WorkspaceAgentService(
                 }
             }
 
-            await SetStateAsync(
-                WorkspaceRunStatus.Failed,
-                "Stopped after reaching the run limit. Send another message to continue.",
-                terminal: true);
+            const string limitError = "Stopped after reaching the run limit. Send another message to continue.";
+            await SetStateAsync(WorkspaceRunStatus.Failed, limitError, terminal: true);
+            registry.Publish(runId, new WorkspaceEvent("done", new { status = "Failed", error = limitError }));
         }
         catch (OperationCanceledException)
         {
@@ -376,11 +375,14 @@ public sealed class WorkspaceAgentService(
         {
             logger.LogWarning(ex, "Workspace run {RunId} failed", runId);
             await SetStateAsync(WorkspaceRunStatus.Failed, ex.Message, terminal: true);
+            registry.Publish(runId, new WorkspaceEvent("done", new { status = "Failed", error = ex.Message }));
         }
         catch (Exception ex)
         {
             logger.LogError(ex, "Workspace run {RunId} failed unexpectedly", runId);
-            await SetStateAsync(WorkspaceRunStatus.Failed, "The run failed: " + ex.Message, terminal: true);
+            var message = "The run failed: " + ex.Message;
+            await SetStateAsync(WorkspaceRunStatus.Failed, message, terminal: true);
+            registry.Publish(runId, new WorkspaceEvent("done", new { status = "Failed", error = message }));
         }
     }
 
@@ -461,7 +463,9 @@ public sealed class WorkspaceAgentService(
         CancellationToken ct)
     {
         var userId = run.UserId;
-        var runId = run.Id;        switch (action.Kind)
+        var runId = run.Id;
+
+        switch (action.Kind)
         {
             case WorkspaceActionKind.List:
             {
