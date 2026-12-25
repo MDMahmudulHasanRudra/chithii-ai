@@ -47,11 +47,11 @@ and Gemma 3 get the sampling values that their makers recommend.
 
 | Where | Reads the prompt | Writes the answer |
 | --- | --- | --- |
-| Docker, 4 threads (default) | about 140 tokens/s | about 48 tokens/s |
+| Docker, 4 threads (default) | 80 to 140 tokens/s | about 48 tokens/s |
 | Docker, 8 threads | about 140 tokens/s | 1.6 tokens/s |
 | Windows without Docker, integrated graphics (Vulkan) | about 880 tokens/s | about 46 tokens/s |
 
-So keep **CPU threads** at the number of physical cores. Short questions start within a second everywhere.
+So keep **CPU threads** at the number of physical cores. Short questions start within one or two seconds.
 If long documents and long chats start too slowly in Docker, which uses the CPU only, run the API outside
 Docker (see "Local development") so that it can use the graphics chip.
 
