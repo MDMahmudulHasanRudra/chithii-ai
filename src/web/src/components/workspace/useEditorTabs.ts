@@ -21,6 +21,16 @@ export function readFile(path: string): Promise<WorkspaceFileContent> {
   return api<WorkspaceFileContent>(`/api/workspace/file?path=${encodeURIComponent(path)}`);
 }
 
+/** What is on disk now. The API replaces a file only when it is told which version that is. */
+async function currentHash(path: string): Promise<string | null> {
+  try {
+    return (await readFile(path)).hash;
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) return null;
+    throw err;
+  }
+}
+
 /** The open files of the current project. Actions throw, so the page decides how to show a problem. */
 export function useEditorTabs() {
   const [session, setSession] = useState<TabSession>({ tabs: [], activePath: null });
@@ -167,12 +177,13 @@ export function useEditorTabs() {
       savingRef.current.add(path);
       setSavingPath(path);
       try {
+        const expectedHash = overwrite ? await currentHash(path) : tab.hash;
         const change = await api<WorkspaceChange>("/api/workspace/file", {
           method: "PUT",
           json: {
             path,
             content: tab.content.replaceAll("\n", tab.eol),
-            expectedHash: overwrite ? null : tab.hash,
+            expectedHash,
             projectPath: project,
           },
         });

@@ -28,8 +28,8 @@ npm run build
 - `BACKEND_INTERNAL_URL` is the address of the API. It is read **at build time**. Default:
   `http://localhost:5080`; the Dockerfile sets `http://backend:8080`.
 - `NEXT_PUBLIC_API_BASE` makes the browser call another address directly. Leave it empty normally.
-- Compression is off because it held back streamed answers. If you want compressed static files, let the
-  reverse proxy in front do it, but not for `text/event-stream`.
+- Pages and scripts are compressed. Streamed answers are not: the API marks them `no-transform`, because
+  compression would hold them back. A reverse proxy in front must not buffer `text/event-stream` either.
 
 | Path | What is there |
 |---|---|

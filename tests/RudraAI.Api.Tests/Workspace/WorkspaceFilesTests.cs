@@ -103,6 +103,16 @@ public class WorkspaceFilesTests
     }
 
     [Fact]
+    public async Task Text_that_could_not_be_opened_again_is_refused()
+    {
+        using var ws = new WorkspaceFixture(o => o.MaxReadChars = 10);
+        ws.Put("a.txt", "short");
+
+        await Refused(413, () => ws.SaveAsync("a.txt", "0123456789ABCDEF"));
+        Assert.Equal("short", ws.Text("a.txt"));
+    }
+
+    [Fact]
     public async Task Creating_a_file_never_replaces_one_that_exists()
     {
         using var ws = new WorkspaceFixture();

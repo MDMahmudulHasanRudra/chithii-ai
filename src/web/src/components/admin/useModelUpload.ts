@@ -13,9 +13,12 @@ export type ModelUpload = {
   secondsLeft: number | null;
 };
 
-/** Checks that need no upload: the extension, the size and the "GGUF" marker at the start. */
+/** Checks that need no upload: the name, the size and the "GGUF" marker at the start. */
 export async function modelFileError(file: File): Promise<string | null> {
   if (!file.name.toLowerCase().endsWith(".gguf")) return "Only .gguf files can be imported.";
+  if (/mmproj|-\d{5}-of-\d{5}\.gguf$/i.test(file.name)) {
+    return `${file.name} is only one part of a model. Copy all its files into the models folder and press Rescan.`;
+  }
   if (file.size > MAX_BYTES) {
     return `${file.name} is ${formatBytes(file.size)}. The limit is 8 GB: copy it into the models folder and press Rescan.`;
   }

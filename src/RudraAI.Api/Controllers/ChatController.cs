@@ -214,6 +214,7 @@ public class ChatController(
             return Conflict(new { message = "No model is loaded. Open Models and load one first." });
 
         var settings = await settingsService.GetAsync(ct);
+        settings = settings with { ContextSize = status.ContextSize ?? settings.ContextSize };
         var history = await db.ChatMessages.AsNoTracking()
             .Where(m => m.SessionId == id && (m.Role == MessageRole.User || m.Role == MessageRole.Assistant))
             .OrderByDescending(m => m.CreatedAt)

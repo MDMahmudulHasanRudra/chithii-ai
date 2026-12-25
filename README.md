@@ -9,27 +9,49 @@ and never enter an image.
 ## Quick start
 
 ```powershell
-# 1. Secrets (already created on this machine; copy from .env.example on a fresh clone)
-Copy-Item .env.example .env      # then edit POSTGRES_PASSWORD
+# 1. Settings: copy the example, then set POSTGRES_PASSWORD in .env
+Copy-Item .env.example .env
 
-# 2. Build and start everything
+# 2. Put at least one GGUF model in the models folder, for example models/qwen3/ (see "Choosing a model")
+
+# 3. Build and start everything
 docker compose up -d --build
 
-# 3. Open the console
+# 4. Open the console
 #    http://localhost:3000
 ```
 
-Sign in with **admin / admin** (seeded on first start; change it before exposing the app).
+Sign in with **admin / admin**, or with `Admin__InitialPassword` if you set it in `.env` before the
+first start. Change the password before anybody else can reach the app; a new one needs at least 8 characters.
 
-On first boot the API applies the EF Core migration, creates the admin user, scans
-`./models` for `*.gguf` files, registers them, and auto-loads the smallest enabled model.
+On first boot the API applies the EF Core migrations, creates the admin user, scans
+`./models` for `*.gguf` files, registers them, and loads the smallest enabled model. Later starts
+load the model that was used last.
+
+## Choosing a model
+
+The defaults are tuned for a small model and for English first. Any chat model in GGUF format works;
+these sizes are for the Q4_K_M files.
+
+| Model | File size | Good for |
+| --- | --- | --- |
+| [Qwen3-0.6B](https://huggingface.co/unsloth/Qwen3-0.6B-GGUF) | 0.4 GB | Fast first setup, short English answers. Facts and other languages are often wrong. |
+| [Qwen3-1.7B](https://huggingface.co/ggml-org/Qwen3-1.7B-GGUF) | 1.3 GB | A better everyday model that is still small |
+| [Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B-GGUF) | 2.5 GB | Better answers, slower without a graphics card |
+| [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B-GGUF) | 5 GB | Workspace / Code runs, longer reasoning |
+
+Copy the file into `models/`, then press **Rescan** on the Models page, or import it there. Qwen3
+and Gemma 3 get the sampling values that their makers recommend.
+
+**Language.** Settings → *Response language* is **English first**: answers are in English unless the user
+asks for another language. Choose *Match the user* when you load a model that is good at other languages.
 
 ## Services
 
 | Service   | Image / build            | Port                | Notes                                  |
 | --------- | ------------------------ | ------------------- | -------------------------------------- |
 | `frontend`| Next.js 16 standalone    | `3000` (public)     | Proxies `/api/*` and `/v1/*` to backend |
-| `backend` | .NET 10 + llama-server   | `127.0.0.1:5080`    | Owns the DB, auth, model lifecycle      |
+| `backend` | .NET 10 + llama-server   | `127.0.0.1:5080`    | Owns the DB, auth, model lifecycle. Volume `rudraai_backend-keys` keeps people signed in after a rebuild |
 | `postgres`| PostgreSQL 17            | internal 5432       | Volume `rudraai_postgres-data`          |
 | llama.cpp | child process of backend | `127.0.0.1:8081`    | Started/stopped by the Model Manager    |
 
@@ -38,21 +60,26 @@ makes load / unload / switch atomic: the API kills the old process and spawns a 
 the new model. The binary path is configurable (`Inference__ServerBinary`) if you later want
 to move inference into a separate container or point at a GPU host.
 
-Nothing except the frontend port is published. `llama.cpp` is never reachable from outside.
+Only the frontend port is open to the network; the backend port answers on this computer only.
+`llama.cpp` is never reachable from outside. If it stops by itself, the console shows why and the next
+load starts it again.
 
 ## Features
 
 - **Dashboard** — inference state, model, token totals, host memory, recent requests (polled).
-- **Chat** — streaming answers, per-session history, reasoning channel, knowledge toggle.
+- **Chat** — streaming Markdown answers, stop and continue, search, per-session history, reasoning
+  channel, knowledge toggle. Long conversations are shortened to fit the model instead of failing.
 - **Models** — GGUF registry, rescan, upload/import, load/unload/switch, live server log tail.
-- **Knowledge** — text/markdown documents, chunked and injected as context (keyword retrieval).
+- **Knowledge** — text/markdown documents, split into parts; the best matches (BM25) go into the prompt.
 - **Workspace / Code** — pick a folder on this PC, then let the local model read, create and edit a
   real project (build mode plans first, then writes file by file). Admin-only, no shell access.
 - **API keys** — create (shown once), revoke, optional per-minute rate limit.
 - **Usage** — per-request tokens, duration, status; clear log.
-- **Settings** — context size, GPU layers, threads, temperature, max tokens, system prompt, thinking mode.
+- **Settings** — response language, context size, GPU layers, threads, temperature, max tokens, system
+  prompt, thinking mode, password.
 - **OpenAI compatibility** — `GET /v1/models`, `POST /v1/chat/completions` (streaming and non-streaming).
-- **Auth** — cookie session for the console, bearer API keys for `/v1`.
+- **Auth** — cookie session for the console, bearer API keys for `/v1`. Ten failed sign-ins in five
+  minutes block further tries for a while, and a password change ends all other sessions.
 
 ## API
 
@@ -92,8 +119,12 @@ Stream events from `/api/chat/sessions/{id}/messages`:
 ```
 data: {"type":"reasoning","text":"..."}
 data: {"type":"delta","text":"..."}
-data: {"type":"done","payload":{"messageId":"...","promptTokens":37,"completionTokens":8,"durationMs":612}}
+data: {"type":"done","payload":{"messageId":"...","promptTokens":37,"completionTokens":8,"durationMs":612,"finishReason":"stop","trimmed":false}}
+data: {"type":"error","text":"..."}
 ```
+
+`finishReason` is `length` when the answer reached **Max tokens**. `trimmed` is `true` when older messages
+were left out because the conversation no longer fits the context.
 
 OpenAI-compatible (bearer API key, or an admin cookie):
 
@@ -104,7 +135,9 @@ Invoke-RestMethod http://localhost:5080/v1/chat/completions -Method Post `
   -Body '{"model":"qwen3-0.6b-q4_k_m","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-Only the subset we implement is supported (no tools, no vision, no logprobs).
+Supported: `messages` (text, also as content parts), `stream`, `stream_options.include_usage`,
+`temperature`, `top_p`, `max_tokens` / `max_completion_tokens` and `stop`. No tools, no vision, no logprobs.
+A prompt that is too long gets `400` with code `context_length_exceeded`; a key over its limit gets `429`.
 
 ## Workspace (code agent)
 
@@ -135,9 +168,12 @@ Each write is backed up and logged in the **Changes** panel, where it can be und
 queued, persisted and streamed over SSE, so refreshing or leaving the page does not stop them;
 the run is re-attached when the project is reopened.
 
-**Model requirements:** set **Context size ≥ 8192** in Settings and reload the model before
-starting a run (a 2048-token context cannot hold the prompt plus a complete file). Qwen3-8B
-Q4_K_M is the practical choice on a 16 GB host; a larger model may not fit in the Docker VM.
+A file is only replaced when the model can see all of it, and files that were cut off are never saved
+half-finished. Saving an existing file through the API needs `expectedHash`, so newer edits are not lost.
+
+**Model requirements:** a context size of 8192 (the default) or more. With 8192 the agent can rewrite
+files up to about 7 KB (fewer for tables of numbers) and only add to larger ones. Qwen3-8B Q4_K_M is the practical choice on a
+16 GB host; a larger model may not fit in the Docker VM, and Qwen3-0.6B is too small for real projects.
 Workspace endpoints require an **admin cookie**; bearer API keys get `401` and cannot reach files.
 
 ## Layout
@@ -147,6 +183,7 @@ RudraAI/
 ├── src/RudraAI.Api/        ASP.NET Core API (Controllers, Data, Entities, Services, Auth)
 │   └── Migrations/         EF Core migrations
 ├── src/web/                Next.js console (app router, src/app/(app)/…)
+├── tests/RudraAI.Api.Tests/ xUnit tests of the API, no database or model needed
 ├── models/qwen3/           Qwen3 GGUF weights — git-ignored, mounted at /models
 ├── models/gemma3/          Gemma 3 GGUF weights — git-ignored, mounted at /models
 ├── workspace/              Fallback workspace when not running in Docker (git-ignored)
@@ -168,7 +205,20 @@ cd src/web
 npm run dev                        # http://localhost:3000, proxies to :5080
 ```
 
+Before you commit:
+
+```powershell
+dotnet test tests/RudraAI.Api.Tests
+```
+
+```powershell
+cd src/web; npx tsc --noEmit; npx eslint src; npm run build
+```
+
 ## Configuration
+
+Without Docker, set these as environment variables or in `.env`. In Docker, `.env` sets the values that
+`.env.example` lists; the paths and ports inside the containers are fixed in `docker-compose.yml`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -177,28 +227,36 @@ npm run dev                        # http://localhost:3000, proxies to :5080
 | `Inference__Port` | `8081` | Loopback port used by llama-server |
 | `Inference__StartupTimeoutSeconds` | `180` | How long to wait for the model to load |
 | `Inference__AutoLoad` | `true` | Load the last-used model on startup |
+| `Inference__Parallel` | `1` | Answers written at the same time. They share the context, so `2` halves it for each |
+| `Inference__CacheRamMb` | `512` | Memory for remembered prompts, which makes the next answer start faster; `0` turns it off |
+| `FRONTEND_PORT` | `3000` | Port of the console. `127.0.0.1:3000` accepts this computer only |
+| `Admin__InitialPassword` | empty | Password of `admin`, read only when the database is empty |
+| `Auth__SecureCookie` | `false` | `true` behind HTTPS |
+| `Proxy__TrustForwardedHeaders` | `false` | `true` only behind your own reverse proxy that sets `X-Forwarded-For` |
+| `Cors__Origins` | `http://localhost:3000` | Other web pages that may call the API, separated by commas |
+| `DataProtection__KeysDirectory` | — | Folder for the keys that protect sign-in cookies (set in Docker) |
 | `ConnectionStrings__Default` | — | Npgsql connection string |
 | `Workspace__Root` | `/workspace` | Container path of the mounted workspace |
 | `Workspace__DisplayRoot` | `C:\…\RudraProjects` | Host path shown in the UI |
 | `WORKSPACE_HOST_PATH` (`.env`) | `./workspace` | Host folder bind-mounted at `/workspace` |
 
-Runtime settings (context size, GPU layers, threads, temperature, max tokens, thinking,
-system prompt) are stored in `SystemSettings` and editable from the UI. Context size and
-GPU layers only take effect on the next model load.
+Runtime settings (response language, context size, GPU layers, threads, temperature, max tokens,
+thinking, system prompt) are stored in `SystemSettings` and editable from the UI. Context size, GPU
+layers and threads only take effect on the next model load.
 
 ## Known limitations
 
-- **Knowledge retrieval is keyword based**, not vector search — no embedding model is
-  installed. Swapping in an embeddings endpoint is the next step for real RAG.
+- **Knowledge retrieval is keyword based** (BM25), not vector search — no embedding model is
+  installed, so a question must share words with the document. Documents added before this version
+  keep their old, larger parts until you upload them again.
 - **One model resident at a time.** Switching unloads the previous model first, which is
   deliberate for a single-GPU/16 GB host.
 - **Workspace runs are model-bound.** They need an 8192-token context and are only as good as
-  the loaded model; a full build runs at the model's token rate (~6 tok/s for Qwen3-8B here).
-- Token counts for streamed answers come from llama.cpp's `usage` chunk; when absent they
-  are estimated as `characters / 4`.
+  the loaded model; a full build runs at the model's token rate (~6 tok/s for Qwen3-8B on a laptop CPU).
+- Token counts for streamed answers come from llama.cpp's `usage` chunk; when absent they are estimated.
 - HTTP only. Put a TLS-terminating reverse proxy in front, then set `Auth__SecureCookie=true`. With it
   on, the first start also needs `Admin__InitialPassword`, so `admin` / `admin` never exists on a server.
-- For Chithii (or any app that sends long instructions), set **Context size ≥ 8192**; the default 2048
-  is too small.
+- Settings saved by an older version are kept. If **Context size** still says 2048, raise it to 8192 for
+  long conversations, Chithii (or any app that sends long instructions) and the Workspace.
 - Default credentials are `admin` / `admin` until changed — do not expose the console
   publicly with them.

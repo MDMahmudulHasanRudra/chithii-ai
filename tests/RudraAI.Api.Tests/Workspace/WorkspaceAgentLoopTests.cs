@@ -329,6 +329,32 @@ public class WorkspaceAgentLoopTests
     }
 
     [Fact]
+    public async Task Carries_on_when_the_model_stops_in_the_middle_of_a_reply()
+    {
+        using var agent = new Agent();
+        agent.Model.Says("ACTION: LIST").BreaksOffAfter("ACTION: WRI").Says(Done);
+
+        await agent.RunAsync();
+
+        Assert.Equal(WorkspaceRunStatus.Completed, agent.Run.Status);
+        Assert.Contains(agent.Steps, s => s.Summary.Contains("connection to the model was lost"));
+    }
+
+    [Fact]
+    public async Task A_file_full_of_numbers_still_fits_in_the_prompt()
+    {
+        using var agent = new Agent();
+        agent.Ws.Put("data.csv", string.Concat(Enumerable.Repeat("3.14159,2.71828,1.41421\n", 500)));
+        agent.Model.Says("ACTION: READ\nPATH: data.csv").Says(Done);
+
+        await agent.RunAsync();
+
+        // Nearly every character of such a file is a token of its own.
+        Assert.InRange(agent.Model.Calls[^1].User.Count(char.IsAsciiDigit), 1_000, 5_000);
+        Assert.Equal(WorkspaceRunStatus.Completed, agent.Run.Status);
+    }
+
+    [Fact]
     public async Task Ends_clearly_when_the_model_is_unloaded_or_too_slow()
     {
         using var unloaded = new Agent();

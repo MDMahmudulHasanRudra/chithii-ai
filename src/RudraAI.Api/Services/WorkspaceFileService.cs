@@ -172,6 +172,9 @@ public class WorkspaceFiles(
             throw new WorkspaceException(409, "The file changed on disk since it was opened. Reload it before saving.");
         if (existing?.Content.Length > _options.MaxReadChars)
             throw new WorkspaceException(413, "This file is too long to edit here. Only its first part is shown, so saving would lose the rest.");
+        // Saved once, it could never be edited here again.
+        if (manual && content.Length > _options.MaxReadChars)
+            throw new WorkspaceException(413, $"The text is longer than {_options.MaxReadChars:N0} characters, the most that can be edited here. Split it into smaller files.");
 
         var bytes = (existing?.Format ?? WorkspaceText.Default).Encode(content);
         CheckSize(bytes.Length);

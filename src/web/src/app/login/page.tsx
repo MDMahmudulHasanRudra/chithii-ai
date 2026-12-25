@@ -2,7 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useRef, useState } from "react";
-import { ApiError, api, errorText } from "@/lib/api";
+import { api, errorText } from "@/lib/api";
 import { ErrorNote, Icon, btn, input } from "@/components/ui";
 
 const stack = [
@@ -33,12 +33,7 @@ export default function LoginPage() {
       await api("/api/auth/login", { method: "POST", json: { username, password } });
       router.replace("/dashboard");
     } catch (err) {
-      const tooMany = err instanceof ApiError && err.status === 429;
-      setError(
-        tooMany
-          ? "Too many sign-in attempts. Wait a minute, then try again."
-          : errorText(err, "Sign-in failed. Try again.")
-      );
+      setError(errorText(err, "Sign-in failed. Try again."));
       sending.current = false;
       setBusy(false);
       passwordRef.current?.select();

@@ -25,7 +25,6 @@ type Run = {
   content: string;
   /** All messages of the conversation, including the one just sent. */
   messages: ChatMessage[];
-  useKnowledge: boolean;
   text: string;
   reasoning: string;
   frame: number;
@@ -81,6 +80,8 @@ export default function ChatView() {
 
   const viewRef = useRef(view);
   const runRef = useRef<Run | null>(null);
+  /** The knowledge switch of the chat in runRef, which can be changed while the answer comes in. */
+  const runKnowledge = useRef(false);
   const lastRunRef = useRef<Run | null>(null);
   const loadRef = useRef<AbortController | null>(null);
   const leftRef = useRef(false);
@@ -132,7 +133,7 @@ export default function ChatView() {
       // Still being answered: the run knows more than the server.
       if (runRef.current?.sessionId === id) {
         setMessages(runRef.current.messages);
-        setUseKnowledge(runRef.current.useKnowledge);
+        setUseKnowledge(runKnowledge.current);
         setLoading(false);
         return;
       }
@@ -210,7 +211,6 @@ export default function ChatView() {
       sessionId,
       content,
       messages: [...messages, localMessage("user", content)],
-      useKnowledge,
       text: "",
       reasoning: "",
       frame: 0,
@@ -224,6 +224,7 @@ export default function ChatView() {
     };
 
     runRef.current = run;
+    runKnowledge.current = useKnowledge;
     lastRunRef.current = run;
     if (override === undefined) setDraft("");
     setError(null);
@@ -391,9 +392,13 @@ export default function ChatView() {
     // A new chat has nothing to save yet: the first message takes the setting along.
     if (!sessionId) return;
 
+    const running = runRef.current?.sessionId === sessionId;
+    if (running) runKnowledge.current = next;
+
     try {
       await api(`/api/chat/sessions/${sessionId}`, { method: "PATCH", json: { useKnowledge: next } });
     } catch (err) {
+      if (running) runKnowledge.current = !next;
       if (leftRef.current || viewRef.current.sessionId !== sessionId) return;
       setUseKnowledge(!next);
       setError(`Could not change the knowledge setting. ${errorText(err)}`);

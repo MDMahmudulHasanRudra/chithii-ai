@@ -23,7 +23,6 @@ public sealed class WorkspaceAgentService(
     WorkspacePromptBuilder prompts,
     LlamaClient llama,
     LlamaServerManager manager,
-    SettingsService settings,
     WorkspaceRunRegistry registry,
     IOptions<WorkspaceOptions> options,
     ILogger<WorkspaceAgentService> logger)
@@ -50,9 +49,9 @@ public sealed class WorkspaceAgentService(
             throw new WorkspaceException(409, ex.Message);
         }
 
-        var slug = manager.Status.ModelSlug
-            ?? throw new WorkspaceException(409, "No model is loaded. Open Models and load one first.");
-        return (slug, (await settings.GetAsync(ct)).ContextSize);
+        return manager.Status is { ModelSlug: { } slug, ContextSize: { } contextSize }
+            ? (slug, contextSize)
+            : throw new WorkspaceException(409, "No model is loaded. Open Models and load one first.");
     }
 
     private async Task SaveAsync(WorkspaceStep? step)
@@ -438,7 +437,8 @@ internal sealed class WorkspaceAgentLoop(
             {
                 throw TooLong();
             }
-            catch (Exception ex) when (ex is HttpRequestException or IOException)
+            catch (Exception ex) when (ex is HttpRequestException or IOException
+                                           or LlamaException { StatusCode: LlamaException.Interrupted or 503 })
             {
                 // The model was stopped or switched, or llama-server crashed. The next attempt waits for a model that is loading.
                 logger.LogWarning(ex, "Workspace run {RunId} lost the model", run.Id);
@@ -488,7 +488,7 @@ internal sealed class WorkspaceAgentLoop(
 
                 return new WorkspaceActionResult(
                     $"START of {path} (the whole file is {file.Bytes} bytes and does not fit):\n" +
-                    $"{WorkspaceText.CutBytes(PlainLines(file.Content), FileBudget)}\n(cut here)\n" +
+                    $"{WorkspacePromptBuilder.CutToTokens(PlainLines(file.Content), FileBudget)}\n(cut here)\n" +
                     "You have not seen the whole file, so you cannot WRITE it. APPEND can add to its end, and new code can go in a new file.");
             }
 
@@ -625,7 +625,7 @@ internal sealed class WorkspaceAgentLoop(
     private string? Show(string path, WorkspaceFileContent file)
     {
         var text = PlainLines(file.Content);
-        if (file.Truncated || Encoding.UTF8.GetByteCount(text) > FileBudget)
+        if (file.Truncated || WorkspacePromptBuilder.EstimateTokens(text) > FileBudget)
             return null;
 
         _shown = (path, file.Hash);
@@ -638,7 +638,7 @@ internal sealed class WorkspaceAgentLoop(
     /// <summary>Keeps long lists inside the prompt. File content is already checked against the same budget.</summary>
     private string Limit(string observation)
     {
-        var text = WorkspaceText.CutBytes(observation, FileBudget + 1_000);
+        var text = WorkspacePromptBuilder.CutToTokens(observation, FileBudget + 300);
         return text.Length == observation.Length ? text : text + "\n(cut here)";
     }
 

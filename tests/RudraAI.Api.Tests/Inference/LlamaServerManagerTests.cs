@@ -40,7 +40,7 @@ public sealed class LlamaServerManagerTests : IAsyncLifetime
 
         var status = await LoadAsync("small");
 
-        Assert.True(status is { Running: true, Ready: true, ModelSlug: "small", LastError: null });
+        Assert.True(status is { Running: true, Ready: true, ModelSlug: "small", LastError: null, ContextSize: 8192 });
     }
 
     [Fact]
@@ -53,6 +53,20 @@ public sealed class LlamaServerManagerTests : IAsyncLifetime
 
         Assert.True(_manager.Status is { Running: false, Ready: false, ModelSlug: null });
         Assert.Contains("cancelled", _manager.Status.LastError);
+        AssertStopped(_started.Single());
+    }
+
+    [Fact]
+    public async Task Unload_ends_a_load_that_is_still_going_on()
+    {
+        _http.Reply = _ => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+        var load = LoadAsync("small");
+        await WaitUntilAsync(() => _manager.Status.Running);
+
+        var status = await _manager.UnloadAsync().WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.True(status is { Running: false, LastError: null });
+        Assert.Contains("cancelled", (await Assert.ThrowsAsync<InvalidOperationException>(() => load)).Message);
         AssertStopped(_started.Single());
     }
 

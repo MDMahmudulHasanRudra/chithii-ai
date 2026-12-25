@@ -211,19 +211,36 @@ public sealed class WorkspacePromptBuilder
     }
 
     /// <summary>
-    /// Rough token count on the safe side: code has more than three bytes per token, and scripts such as Bangla
-    /// use three bytes for each character.
+    /// Rough token count on the safe side: most code has more than three bytes per token, but in tables of
+    /// numbers every digit is a token.
     /// </summary>
-    public static int EstimateTokens(string text) => Encoding.UTF8.GetByteCount(text) / 3 + 1;
+    public static int EstimateTokens(string text)
+        => Math.Max(Encoding.UTF8.GetByteCount(text) / 3 + 1, ChatPromptBuilder.EstimateTokens(text));
+
+    /// <summary>The longest start of the text with at most this many tokens.</summary>
+    public static string CutToTokens(string text, int budget)
+    {
+        var low = 0;
+        var high = text.Length;
+        while (low < high)
+        {
+            var middle = (low + high + 1) / 2;
+            if (EstimateTokens(text[..middle]) <= budget)
+                low = middle;
+            else
+                high = middle - 1;
+        }
+        return WorkspaceText.Cut(text, low);
+    }
 
     /// <summary>
-    /// How many bytes of a file can be shown so that the model still has room to write the whole file back.
+    /// How many tokens of a file can be shown so that the model still has room to write the whole file back.
     /// </summary>
     public static int FileBudget(int contextSize, string systemPrompt, string planText)
     {
         // 1,000 tokens hold the file list, the recent actions and the fixed text of a turn.
         var free = contextSize - EstimateTokens(systemPrompt) - EstimateTokens(planText) - 1_000;
-        return Math.Clamp(free * 4 / 9 * 3, 1_500, 24_000);
+        return Math.Clamp(free * 4 / 9, 500, 8_000);
     }
 
     public static string Normalize(string path)

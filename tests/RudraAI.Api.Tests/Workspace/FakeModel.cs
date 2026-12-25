@@ -22,6 +22,16 @@ internal sealed class FakeModel : HttpMessageHandler
     /// <summary>The reply stops at the output limit.</summary>
     public FakeModel IsCutOffAfter(string text) => Says(text, "length");
 
+    /// <summary>The connection ends before the reply does, as when llama-server is stopped.</summary>
+    public FakeModel BreaksOffAfter(string text)
+    {
+        _replies.Enqueue(() => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(Stream(text, null).Replace("data: [DONE]\n\n", ""), Encoding.UTF8)
+        });
+        return this;
+    }
+
     public FakeModel Does(Action action, string text)
     {
         Says(text);

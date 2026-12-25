@@ -5,6 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, api, errorText, onSignedOut } from "@/lib/api";
 import type { InferenceStatus } from "@/lib/types";
+import { confirmLeave } from "@/components/admin/useLeaveGuard";
 import { ErrorNote, Icon, btn, type IconName } from "@/components/ui";
 
 const groups: { label: string; items: { href: string; label: string; icon: IconName }[] }[] = [
@@ -126,6 +127,7 @@ export default function Shell({ children }: { children: React.ReactNode }) {
   }, [pathname, user]);
 
   async function logout() {
+    if (!confirmLeave()) return;
     await api("/api/auth/logout", { method: "POST" }).catch(() => undefined);
     router.replace("/login");
   }

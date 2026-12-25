@@ -21,6 +21,8 @@ export type InferenceStatus = {
   ready: boolean;
   /** Why the last load failed, if it did. */
   lastError: string | null;
+  /** Tokens one request can use in the running model, or null when none runs. */
+  contextSize: number | null;
 };
 
 export type ChatSession = {

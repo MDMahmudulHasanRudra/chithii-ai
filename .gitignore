@@ -17,6 +17,7 @@ models/**
 # --- .NET ---
 bin/
 obj/
+TestResults/
 *.user
 
 # --- Node / Next.js ---

@@ -112,6 +112,9 @@ public sealed class SettingsService(RudraDbContext db)
     }
 }
 
+/// <param name="ContextSize">
+/// Tokens one request can use in the running model. The saved setting can be newer than the loaded model.
+/// </param>
 public sealed record InferenceStatus(
     bool Running,
     string? ModelSlug,
@@ -120,7 +123,8 @@ public sealed record InferenceStatus(
     int? Pid,
     DateTimeOffset? StartedAt,
     bool Ready = false,
-    string? LastError = null)
+    string? LastError = null,
+    int? ContextSize = null)
 {
     public static InferenceStatus Stopped(int port, string? lastError = null) =>
         new(false, null, null, port, null, null, false, lastError);
@@ -145,6 +149,7 @@ public sealed class LlamaServerManager(
     private readonly Lock _sync = new();
     private readonly LinkedList<string> _log = new();
     private Process? _process;
+    private CancellationTokenSource? _loading;
     private bool _ready;
     private string? _lastError;
     private InferenceStatus _status = InferenceStatus.Stopped(options.Value.Port);
@@ -190,6 +195,8 @@ public sealed class LlamaServerManager(
     internal async Task<InferenceStatus> LoadAsync(ModelRecord model, AppSettings settings, bool onlyIfIdle, CancellationToken ct)
     {
         await _gate.WaitAsync(ct);
+        using var loading = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        lock (_sync) { _loading = loading; }
         try
         {
             if (onlyIfIdle && Status.Running)
@@ -200,16 +207,17 @@ public sealed class LlamaServerManager(
                 throw new FileNotFoundException($"The file for {model.DisplayName} is missing. Rescan the models folder.");
 
             await StopInternalAsync();
-            await EnsurePortIsFreeAsync(ct);
-
             try
             {
+                await EnsurePortIsFreeAsync(loading.Token);
                 var process = StartServer(model, settings);
-                await WaitForServerAsync(process, model, ct);
+                await WaitForServerAsync(process, model, loading.Token);
             }
-            catch
+            catch (Exception ex)
             {
                 await StopInternalAsync();
+                if (ex is OperationCanceledException && !ct.IsCancellationRequested)
+                    throw new InvalidOperationException($"Loading {model.DisplayName} was cancelled.");
                 throw;
             }
 
@@ -230,6 +238,7 @@ public sealed class LlamaServerManager(
         }
         finally
         {
+            lock (_sync) { _loading = null; }
             _gate.Release();
         }
     }
@@ -255,8 +264,20 @@ public sealed class LlamaServerManager(
         }
     }
 
+    /// <summary>Stops the model. A load that is still going on is cancelled, not waited for.</summary>
     public async Task<InferenceStatus> UnloadAsync()
     {
+        CancellationTokenSource? loading;
+        lock (_sync) { loading = _loading; }
+        try
+        {
+            loading?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // The load ended at this moment.
+        }
+
         await _gate.WaitAsync();
         try
         {
@@ -365,7 +386,8 @@ public sealed class LlamaServerManager(
         lock (_sync)
         {
             _process = process;
-            _status = new InferenceStatus(true, model.Slug, model.Id, _options.Port, process.Id, DateTimeOffset.UtcNow);
+            _status = new InferenceStatus(true, model.Slug, model.Id, _options.Port, process.Id, DateTimeOffset.UtcNow,
+                ContextSize: settings.ContextSize / Math.Max(1, _options.Parallel));
         }
 
         process.OutputDataReceived += (_, e) => { if (e.Data is not null) AppendLog(e.Data); };

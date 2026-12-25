@@ -45,7 +45,6 @@ public class WorkspaceController(
     WorkspacePathResolver paths,
     WorkspaceRunQueue queue,
     WorkspaceRunRegistry registry,
-    SettingsService settings,
     LlamaServerManager manager,
     RudraDbContext db) : ControllerBase
 {
@@ -138,20 +137,19 @@ public class WorkspaceController(
             if (string.IsNullOrWhiteSpace(request.Prompt))
                 throw new WorkspaceException(400, "Describe what the agent should build or change.");
 
-            if (!manager.Status.Running)
+            if (manager.Status is not { Running: true, ContextSize: { } contextSize })
                 throw new WorkspaceException(409, "No model is loaded. Open Models and load one first.");
 
-            var appSettings = await settings.GetAsync(ct);
             var required = paths.Options.RequiredContextSize;
-            if (appSettings.ContextSize < required)
+            if (contextSize < required)
             {
                 throw new WorkspaceException(409,
-                    $"The model context is {appSettings.ContextSize} tokens. The workspace agent needs at least {required}. " +
+                    $"The model context is {contextSize} tokens. The workspace agent needs at least {required}. " +
                     "Raise Context size in Settings and reload the model.");
             }
 
             // The model has to hold the request, the project files and its answer at the same time.
-            if (WorkspacePromptBuilder.EstimateTokens(request.Prompt) > appSettings.ContextSize / 4)
+            if (WorkspacePromptBuilder.EstimateTokens(request.Prompt) > contextSize / 4)
                 throw new WorkspaceException(400, "The request is too long for the model's context. Shorten it, or split it into several runs.");
 
             var active = await db.WorkspaceRuns.AnyAsync(r => r.ProjectPath == project

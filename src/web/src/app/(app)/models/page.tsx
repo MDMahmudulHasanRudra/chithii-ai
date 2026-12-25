@@ -40,7 +40,6 @@ export default function ModelsPage() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [risky, setRisky] = useState<Model | null>(null);
-  const [replacing, setReplacing] = useState<File | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const { upload, start, cancel } = useModelUpload((result) => {
@@ -97,8 +96,11 @@ export default function ModelsPage() {
       return;
     }
     const name = file.name.replace(/\.gguf$/i, "").toLowerCase();
-    if (available.some((model) => model.displayName.toLowerCase() === name)) setReplacing(file);
-    else start(file);
+    if (available.some((model) => model.displayName.toLowerCase() === name)) {
+      setError(`${file.name} is already in the models folder. Rename your file to import it as another model.`);
+      return;
+    }
+    start(file);
   }
 
   return (
@@ -313,20 +315,6 @@ export default function ModelsPage() {
           <p>
             <span className="font-medium text-fg">{risky.displayName}</span> is {formatBytes(risky.sizeBytes)},
             more than the memory of this computer. Loading can fail or make the computer very slow.
-          </p>
-        </ConfirmDialog>
-      )}
-
-      {replacing && (
-        <ConfirmDialog
-          title="Replace this model?"
-          confirmLabel="Upload and replace"
-          onConfirm={() => start(replacing)}
-          onClose={() => setReplacing(null)}
-        >
-          <p className="[overflow-wrap:anywhere]">
-            <span className="font-medium text-fg">{replacing.name}</span> is already in the models folder. The
-            upload replaces that file.
           </p>
         </ConfirmDialog>
       )}
