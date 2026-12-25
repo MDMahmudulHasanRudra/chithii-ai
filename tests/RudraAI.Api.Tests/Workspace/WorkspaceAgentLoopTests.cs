@@ -329,6 +329,31 @@ public class WorkspaceAgentLoopTests
     }
 
     [Fact]
+    public async Task Success_claimed_without_doing_anything_is_not_believed()
+    {
+        using var agent = new Agent();
+        agent.Ws.Put("a.js", "const a = 1;\n");
+        agent.Model.Says("ACTION: DONE\nSUMMARY: I changed a.js.").Says("ACTION: READ\nPATH: a.js").Says(Write("a.js", "const a = 2;\n")).Says(Done);
+
+        await agent.RunAsync();
+
+        Assert.Equal("const a = 2;\n", agent.Ws.Text("a.js"));
+        Assert.DoesNotContain(agent.Steps, s => s.Summary.Contains("I changed a.js") || s.Summary.Contains("No files were changed"));
+    }
+
+    [Fact]
+    public async Task A_run_without_changes_says_so()
+    {
+        using var agent = new Agent();
+        agent.Model.Says(Done).Says("ACTION: DONE\nSUMMARY: I changed a.js.");
+
+        await agent.RunAsync();
+
+        Assert.Equal(WorkspaceRunStatus.Completed, agent.Run.Status);
+        Assert.Equal("No files were changed in this run.", agent.Steps[^1].Summary);
+    }
+
+    [Fact]
     public async Task Carries_on_when_the_model_stops_in_the_middle_of_a_reply()
     {
         using var agent = new Agent();

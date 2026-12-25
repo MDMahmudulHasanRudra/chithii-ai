@@ -235,6 +235,7 @@ internal sealed class WorkspaceAgentLoop(
         var badReplies = 0;
         var errors = 0;
         var doneNudges = 0;
+        var changed = false;
         var noOps = 0;
 
         for (var executed = 0; executed < options.MaxSteps && DateTimeOffset.UtcNow < deadline;)
@@ -299,8 +300,20 @@ internal sealed class WorkspaceAgentLoop(
                     continue;
                 }
 
+                // Small models like to claim success at once, without having looked at a single file.
+                if (executed == 1)
+                {
+                    observation = "DONE is premature: nothing was read or changed yet, so the request is not done. " +
+                                  "Start with ACTION: READ and the PATH of the file that matters.";
+                    await AddStepAsync(WorkspaceStepKind.Error, "DONE ignored: nothing was done yet.", detail: observation);
+                    Remember(action, observation);
+                    continue;
+                }
+
                 await AddStepAsync(WorkspaceStepKind.Note, string.IsNullOrWhiteSpace(action.Summary) ? "Run complete" : action.Summary,
                     detail: action.Summary);
+                if (!changed)
+                    await AddStepAsync(WorkspaceStepKind.Note, "No files were changed in this run.");
                 if (_draft is null)
                     await FinishAsync(WorkspaceRunStatus.Completed);
                 else
@@ -330,6 +343,7 @@ internal sealed class WorkspaceAgentLoop(
                 {
                     noOps = 0;
                     doneNudges = 0;
+                    changed = true;
                     ForgetReads();
                     await AddStepAsync(
                         WorkspaceStepKind.File,

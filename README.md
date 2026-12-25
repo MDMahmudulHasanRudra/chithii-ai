@@ -43,6 +43,18 @@ these sizes are for the Q4_K_M files.
 Copy the file into `models/`, then press **Rescan** on the Models page, or import it there. Qwen3
 and Gemma 3 get the sampling values that their makers recommend.
 
+**Speed.** Measured with Qwen3-0.6B on a laptop with 4 cores (Intel i5-1145G7):
+
+| Where | Reads the prompt | Writes the answer |
+| --- | --- | --- |
+| Docker, 4 threads (default) | about 140 tokens/s | about 48 tokens/s |
+| Docker, 8 threads | about 140 tokens/s | 1.6 tokens/s |
+| Windows without Docker, integrated graphics (Vulkan) | about 880 tokens/s | about 46 tokens/s |
+
+So keep **CPU threads** at the number of physical cores. Short questions start within a second everywhere.
+If long documents and long chats start too slowly in Docker, which uses the CPU only, run the API outside
+Docker (see "Local development") so that it can use the graphics chip.
+
 **Language.** Settings → *Response language* is **English first**: answers are in English unless the user
 asks for another language. Choose *Match the user* when you load a model that is good at other languages.
 

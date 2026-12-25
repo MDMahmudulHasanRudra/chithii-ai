@@ -199,14 +199,14 @@ function SettingsCards({ initial }: { initial: AppSettings }) {
           </FormField>
           <FormField
             label="GPU layers"
-            hint="Parts of the model that run on the GPU. 0 is CPU only, 99 is everything."
+            hint="Parts of the model that run on the GPU. 0 is CPU only, 99 is everything. Has no effect in Docker, which uses the CPU."
             error={errors.gpuLayers}
           >
             {(props) => numberInput(props, "gpuLayers")}
           </FormField>
           <FormField
             label="CPU threads"
-            hint="1 to 256. The number of physical cores works best."
+            hint="1 to 256. Use the number of physical cores, usually half of what Windows shows. More can make answers many times slower."
             error={errors.threads}
           >
             {(props) => numberInput(props, "threads")}
