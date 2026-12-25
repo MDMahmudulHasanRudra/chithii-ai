@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
@@ -13,8 +14,16 @@ namespace RudraAI.Api.Controllers;
 
 public sealed class OpenAiMessage
 {
-    public string Role { get; set; } = "user";
-    public string Content { get; set; } = string.Empty;
+    public string? Role { get; set; } = "user";
+
+    /// <summary>A string, or an array of parts such as {"type":"text","text":"..."}.</summary>
+    public JsonElement Content { get; set; }
+}
+
+public sealed class OpenAiStreamOptions
+{
+    [JsonPropertyName("include_usage")]
+    public bool? IncludeUsage { get; set; }
 }
 
 public sealed class ChatTemplateKwargs
@@ -28,12 +37,24 @@ public sealed class OpenAiChatRequest
     public string? Model { get; set; }
     public List<OpenAiMessage>? Messages { get; set; }
     public double? Temperature { get; set; }
+
+    [JsonPropertyName("top_p")]
     public double? TopP { get; set; }
 
     [JsonPropertyName("max_tokens")]
     public int? MaxTokens { get; set; }
 
+    /// <summary>The newer name of max_tokens. It wins when both are sent.</summary>
+    [JsonPropertyName("max_completion_tokens")]
+    public int? MaxCompletionTokens { get; set; }
+
+    /// <summary>A string or an array of strings.</summary>
+    public JsonElement Stop { get; set; }
+
     public bool? Stream { get; set; }
+
+    [JsonPropertyName("stream_options")]
+    public OpenAiStreamOptions? StreamOptions { get; set; }
 
     [JsonPropertyName("chat_template_kwargs")]
     public ChatTemplateKwargs? ChatTemplateKwargs { get; set; }
@@ -48,7 +69,8 @@ public class OpenAiCompatController(
     LlamaClient llama,
     LlamaServerManager manager,
     SettingsService settingsService,
-    UsageLogger usageLogger) : ControllerBase
+    UsageLogger usageLogger,
+    ILogger<OpenAiCompatController> logger) : ControllerBase
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
@@ -77,8 +99,10 @@ public class OpenAiCompatController(
     [HttpPost("chat/completions")]
     public async Task<IActionResult> ChatCompletions([FromBody] OpenAiChatRequest request, CancellationToken ct)
     {
-        if (request.Messages is null || request.Messages.Count == 0)
-            return BadRequest(Error("messages is required.", "invalid_request_error"));
+        if (!TryReadTurns(request.Messages, out var turns, out var problem)
+            || !TryReadStop(request.Stop, out var stop, out problem)
+            || !AreNumbersValid(request, out problem))
+            return BadRequest(Error(problem, "invalid_request_error"));
 
         var status = manager.Status;
         if (!status.Running || status.ModelSlug is null)
@@ -93,115 +117,157 @@ public class OpenAiCompatController(
             return StatusCode(503, Error(ex.Message, "service_unavailable"));
         }
 
-        var settings = await settingsService.GetAsync(ct);
-        var turns = request.Messages
-            .Where(m => !string.IsNullOrWhiteSpace(m.Content))
-            .Select(m => new ChatTurn(m.Role, m.Content))
-            .ToList();
+        // Another model may have been loaded while this request waited.
+        status = manager.Status;
+        if (!status.Running || status.ModelSlug is null)
+            return StatusCode(503, Error("No model is loaded on this instance.", "service_unavailable"));
 
+        var settings = await settingsService.GetAsync(ct);
         var completionRequest = new CompletionRequest
         {
-            Model = request.Model ?? status.ModelSlug,
+            // Only one model is loaded at a time, so it answers whatever name the client asked for.
+            Model = status.ModelSlug,
             Messages = turns,
             Temperature = request.Temperature ?? settings.Temperature,
-            MaxTokens = request.MaxTokens ?? settings.MaxTokens,
+            MaxTokens = request.MaxCompletionTokens ?? request.MaxTokens ?? settings.MaxTokens,
             TopP = request.TopP ?? 0.95,
+            // LEAD: connect when CompletionRequest.Stop is merged:  Stop = stop,
             EnableThinking = request.ChatTemplateKwargs?.EnableThinking ?? settings.EnableThinking
         };
 
         var apiKeyId = Guid.TryParse(User.FindFirstValue("api_key_id"), out var keyId) ? keyId : (Guid?)null;
-        var completionId = "chatcmpl-" + Guid.NewGuid().ToString("n")[..24];
-        var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+
+        return request.Stream is true
+            ? await StreamAsync(completionRequest, request.StreamOptions?.IncludeUsage is true, apiKeyId, ct)
+            : await CompleteAsync(completionRequest, apiKeyId, ct);
+    }
+
+    private async Task<IActionResult> CompleteAsync(CompletionRequest completionRequest, Guid? apiKeyId, CancellationToken ct)
+    {
         var stopwatch = Stopwatch.StartNew();
-
-        if (request.Stream is true)
-            return await StreamAsync(completionRequest, completionId, created, apiKeyId, stopwatch, ct);
-
+        CompletionResult result;
         try
         {
-            var result = await llama.CompleteAsync(completionRequest, ct);
-            stopwatch.Stop();
-
-            await usageLogger.RecordAsync("/v1/chat/completions", 200, result.PromptTokens, result.CompletionTokens,
-                (int)stopwatch.ElapsedMilliseconds, apiKeyId, modelId: null, ct: ct);
-
-            return Ok(new
-            {
-                id = completionId,
-                @object = "chat.completion",
-                created,
-                model = completionRequest.Model,
-                choices = new[]
-                {
-                    new
-                    {
-                        index = 0,
-                        message = new
-                        {
-                            role = "assistant",
-                            content = result.Content,
-                            reasoning_content = result.Reasoning
-                        },
-                        finish_reason = result.FinishReason
-                    }
-                },
-                usage = new
-                {
-                    prompt_tokens = result.PromptTokens,
-                    completion_tokens = result.CompletionTokens,
-                    total_tokens = result.PromptTokens + result.CompletionTokens
-                }
-            });
+            result = await llama.CompleteAsync(completionRequest, ct);
         }
-        catch (LlamaException ex)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            stopwatch.Stop();
-            await usageLogger.RecordAsync("/v1/chat/completions", 502, 0, 0, (int)stopwatch.ElapsedMilliseconds, apiKeyId, ct: ct);
-            return StatusCode(502, Error(ex.Message, "upstream_error"));
+            return await FailAsync(ex, apiKeyId, stopwatch);
         }
+
+        await RecordAsync(200, result.PromptTokens, result.CompletionTokens, stopwatch, apiKeyId);
+
+        return Ok(new
+        {
+            id = NewCompletionId(),
+            @object = "chat.completion",
+            created = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            model = completionRequest.Model,
+            choices = new[]
+            {
+                new
+                {
+                    index = 0,
+                    message = new
+                    {
+                        role = "assistant",
+                        content = result.Content,
+                        reasoning_content = result.Reasoning
+                    },
+                    finish_reason = result.FinishReason
+                }
+            },
+            usage = Usage(result.PromptTokens, result.CompletionTokens)
+        });
     }
 
     private async Task<IActionResult> StreamAsync(
         CompletionRequest completionRequest,
-        string completionId,
-        long created,
+        bool includeUsage,
         Guid? apiKeyId,
-        Stopwatch stopwatch,
         CancellationToken ct)
     {
+        var stopwatch = Stopwatch.StartNew();
+        await using var chunks = llama.StreamAsync(completionRequest, ct).GetAsyncEnumerator(ct);
+
+        // llama.cpp refuses a request before its first chunk. Wait for that chunk, so that a
+        // refusal is a normal HTTP error and not a stream that starts with 200.
+        bool more;
+        try
+        {
+            more = await chunks.MoveNextAsync();
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            return await FailAsync(ex, apiKeyId, stopwatch);
+        }
+
         Response.Headers.ContentType = "text/event-stream";
         Response.Headers.CacheControl = "no-cache";
         Response.Headers["X-Accel-Buffering"] = "no";
         HttpContext.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()?.DisableBuffering();
 
+        var outcome = await RelayAsync(chunks, more, completionRequest, includeUsage, Response, logger, ct);
+        if (outcome is not null)
+            await RecordAsync(outcome.StatusCode, outcome.PromptTokens, outcome.CompletionTokens, stopwatch, apiKeyId);
+
+        return new EmptyResult();
+    }
+
+    internal sealed record StreamOutcome(int StatusCode, int PromptTokens, int CompletionTokens);
+
+    /// <summary>
+    /// Passes chunks on in OpenAI format. A failure ends as an error chunk. Returns null when the client left.
+    /// </summary>
+    /// <param name="chunks">Already moved to its first chunk; <paramref name="more"/> is the result of that.</param>
+    internal static async Task<StreamOutcome?> RelayAsync(
+        IAsyncEnumerator<StreamDelta> chunks,
+        bool more,
+        CompletionRequest completionRequest,
+        bool includeUsage,
+        HttpResponse response,
+        ILogger logger,
+        CancellationToken ct)
+    {
+        var completionId = NewCompletionId();
+        var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var text = new StringBuilder();
         int? promptTokens = null;
         int? completionTokens = null;
         string? finishReason = null;
 
-        async Task WriteChunkAsync(object delta, string? finish)
+        async Task WriteAsync(string data)
         {
-            var payload = new
-            {
-                id = completionId,
-                @object = "chat.completion.chunk",
-                created,
-                model = completionRequest.Model,
-                choices = new[] { new { index = 0, delta, finish_reason = finish } }
-            };
-
-            await Response.WriteAsync($"data: {JsonSerializer.Serialize(payload, Json)}\n\n", ct);
-            await Response.Body.FlushAsync(ct);
+            await response.WriteAsync($"data: {data}\n\n", ct);
+            await response.Body.FlushAsync(ct);
         }
+
+        Task WriteChunkAsync(object delta, string? finish) => WriteAsync(JsonSerializer.Serialize(new
+        {
+            id = completionId,
+            @object = "chat.completion.chunk",
+            created,
+            model = completionRequest.Model,
+            choices = new[] { new { index = 0, delta, finish_reason = finish } }
+        }, Json));
+
+        StreamOutcome Outcome(int statusCode) => new(
+            statusCode,
+            promptTokens ?? completionRequest.Messages.Sum(m => ChatPromptBuilder.EstimateTokens(m.Content)),
+            completionTokens ?? ChatPromptBuilder.EstimateTokens(text.ToString()));
 
         try
         {
             await WriteChunkAsync(new { role = "assistant", content = string.Empty }, null);
 
-            await foreach (var chunk in llama.StreamAsync(completionRequest, ct))
+            while (more)
             {
+                var chunk = chunks.Current;
                 if (chunk.Reasoning is not null)
+                {
+                    text.Append(chunk.Reasoning);
                     await WriteChunkAsync(new { reasoning_content = chunk.Reasoning }, null);
+                }
 
                 if (chunk.Text is not null)
                 {
@@ -209,37 +275,248 @@ public class OpenAiCompatController(
                     await WriteChunkAsync(new { content = chunk.Text }, null);
                 }
 
-                promptTokens ??= chunk.PromptTokens;
-                completionTokens ??= chunk.CompletionTokens;
+                promptTokens = chunk.PromptTokens ?? promptTokens;
+                completionTokens = chunk.CompletionTokens ?? completionTokens;
                 finishReason = chunk.FinishReason ?? finishReason;
+                more = await chunks.MoveNextAsync();
             }
 
-            await WriteChunkAsync(new { }, finishReason ?? "stop");
-            await Response.WriteAsync("data: [DONE]\n\n", ct);
-            await Response.Body.FlushAsync(ct);
-        }
-        catch (OperationCanceledException)
-        {
-            return new EmptyResult();
-        }
-        catch (Exception ex) when (ex is LlamaException or HttpRequestException)
-        {
-            await Response.WriteAsync($"data: {JsonSerializer.Serialize(new { error = new { message = ex.Message, type = "upstream_error" } }, Json)}\n\n", ct);
-            await Response.WriteAsync("data: [DONE]\n\n", ct);
-        }
+            if (finishReason is null)
+                throw new IOException("The inference server stopped before the answer was complete.");
 
-        stopwatch.Stop();
-        await usageLogger.RecordAsync(
-            "/v1/chat/completions",
-            200,
-            promptTokens ?? Math.Max(1, completionRequest.Messages.Sum(m => m.Content.Length) / 4),
-            completionTokens ?? Math.Max(1, text.Length / 4),
-            (int)stopwatch.ElapsedMilliseconds,
-            apiKeyId,
-            ct: CancellationToken.None);
+            await WriteChunkAsync(new { }, finishReason);
 
-        return new EmptyResult();
+            var outcome = Outcome(200);
+            if (includeUsage)
+            {
+                await WriteAsync(JsonSerializer.Serialize(new
+                {
+                    id = completionId,
+                    @object = "chat.completion.chunk",
+                    created,
+                    model = completionRequest.Model,
+                    choices = Array.Empty<object>(),
+                    usage = Usage(outcome.PromptTokens, outcome.CompletionTokens)
+                }, Json));
+            }
+
+            await WriteAsync("[DONE]");
+            return outcome;
+        }
+        catch (Exception) when (ct.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch (Exception ex)
+        {
+            var (statusCode, error) = Describe(ex);
+            logger.LogError(ex, "Streamed completion failed");
+
+            try
+            {
+                await WriteAsync(JsonSerializer.Serialize(error, Json));
+                await WriteAsync("[DONE]");
+            }
+            catch (Exception writeError) when (writeError is OperationCanceledException or IOException)
+            {
+                // The client is gone as well.
+            }
+
+            return Outcome(statusCode);
+        }
     }
 
-    private static object Error(string message, string type) => new { error = new { message, type } };
+    private async Task<IActionResult> FailAsync(Exception exception, Guid? apiKeyId, Stopwatch stopwatch)
+    {
+        var (statusCode, error) = Describe(exception);
+        logger.LogError(exception, "Completion failed with {StatusCode}", statusCode);
+        await RecordAsync(statusCode, 0, 0, stopwatch, apiKeyId);
+        return StatusCode(statusCode, error);
+    }
+
+    internal static (int StatusCode, object Error) Describe(Exception exception) => exception switch
+    {
+        LlamaException when ChatPromptBuilder.IsContextOverflow(exception) => (400, Error(
+            "The messages are too long for the context size of the loaded model. Shorten them, or raise the context size.",
+            "invalid_request_error", "context_length_exceeded", "messages")),
+        LlamaException => (502, Error(exception.Message, "upstream_error")),
+        _ => (502, Error("The inference server did not give a complete answer. Try again.", "upstream_error"))
+    };
+
+    /// <summary>An answer that is ready must not be lost because its usage row could not be written.</summary>
+    private async Task RecordAsync(int statusCode, int promptTokens, int completionTokens, Stopwatch stopwatch, Guid? apiKeyId)
+    {
+        try
+        {
+            await usageLogger.RecordAsync("/v1/chat/completions", statusCode, promptTokens, completionTokens,
+                (int)stopwatch.ElapsedMilliseconds, apiKeyId, ct: CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Could not record usage");
+        }
+    }
+
+    internal static bool AreNumbersValid(OpenAiChatRequest request, [NotNullWhen(false)] out string? problem)
+    {
+        problem = request switch
+        {
+            { Temperature: < 0 or > 2 } => "temperature must be between 0 and 2.",
+            { MaxTokens: < 1 } => "max_tokens must be at least 1.",
+            { MaxCompletionTokens: < 1 } => "max_completion_tokens must be at least 1.",
+            _ => null
+        };
+        return problem is null;
+    }
+
+    internal static bool TryReadTurns(
+        IReadOnlyList<OpenAiMessage>? messages,
+        out List<ChatTurn> turns,
+        [NotNullWhen(false)] out string? problem)
+    {
+        turns = [];
+        problem = null;
+
+        if (messages is null || messages.Count == 0)
+        {
+            problem = "messages is required.";
+            return false;
+        }
+
+        for (var i = 0; i < messages.Count; i++)
+        {
+            var role = messages[i]?.Role?.ToLowerInvariant() switch
+            {
+                "developer" => "system", // the newer OpenAI name; chat templates only know "system"
+                "system" => "system",
+                "user" => "user",
+                "assistant" => "assistant",
+                "tool" => "tool",
+                _ => null
+            };
+
+            if (role is null)
+            {
+                problem = $"messages[{i}].role must be system, developer, user, assistant or tool.";
+                return false;
+            }
+
+            if (!TryReadContent(messages[i].Content, out var content, out var contentProblem))
+            {
+                problem = $"messages[{i}].content {contentProblem}";
+                return false;
+            }
+
+            if (!string.IsNullOrWhiteSpace(content))
+                turns.Add(new ChatTurn(role, content));
+        }
+
+        if (turns.Count > 0)
+            return true;
+
+        problem = "messages must contain at least one message with text.";
+        return false;
+    }
+
+    private static bool TryReadContent(JsonElement content, out string text, [NotNullWhen(false)] out string? problem)
+    {
+        text = string.Empty;
+        problem = null;
+
+        if (content.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
+            return true;
+
+        if (content.ValueKind == JsonValueKind.String)
+            return TryReadString(content, out text, out problem);
+
+        if (content.ValueKind != JsonValueKind.Array)
+        {
+            problem = "must be a string or an array of text parts.";
+            return false;
+        }
+
+        var parts = new List<string>();
+        foreach (var part in content.EnumerateArray())
+        {
+            var hasType = part.ValueKind == JsonValueKind.Object
+                && part.TryGetProperty("type", out var typeName) && typeName.ValueKind == JsonValueKind.String;
+
+            if (hasType && !part.GetProperty("type").ValueEquals("text"))
+            {
+                problem = "can only have parts of type \"text\". This server does not read images, audio or files.";
+                return false;
+            }
+
+            if (!hasType || !part.TryGetProperty("text", out var value) || value.ValueKind != JsonValueKind.String)
+            {
+                problem = "has a part that is not {\"type\":\"text\",\"text\":\"...\"}.";
+                return false;
+            }
+
+            if (!TryReadString(value, out var partText, out problem))
+                return false;
+
+            parts.Add(partText);
+        }
+
+        text = string.Join('\n', parts);
+        return true;
+    }
+
+    internal static bool TryReadStop(JsonElement stop, out IReadOnlyList<string>? values, [NotNullWhen(false)] out string? problem)
+    {
+        values = null;
+        problem = null;
+
+        if (stop.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
+            return true;
+
+        JsonElement[] items = stop.ValueKind == JsonValueKind.Array ? [.. stop.EnumerateArray()] : [stop];
+        var list = new List<string>();
+        foreach (var item in items)
+        {
+            if (item.ValueKind != JsonValueKind.String || !TryReadString(item, out var value, out _))
+            {
+                problem = "stop must be a string or an array of strings.";
+                return false;
+            }
+
+            // An empty stop text would match everywhere.
+            if (value.Length > 0)
+                list.Add(value);
+        }
+
+        if (list.Count > 0)
+            values = list;
+        return true;
+    }
+
+    private static bool TryReadString(JsonElement element, out string text, [NotNullWhen(false)] out string? problem)
+    {
+        try
+        {
+            text = element.GetString() ?? string.Empty;
+            problem = null;
+            return true;
+        }
+        catch (InvalidOperationException)
+        {
+            // Half of an emoji, for example from a client that cut its text at a fixed length.
+            text = string.Empty;
+            problem = "is not valid Unicode text.";
+            return false;
+        }
+    }
+
+    private static string NewCompletionId() => "chatcmpl-" + Guid.NewGuid().ToString("n")[..24];
+
+    private static object Usage(int promptTokens, int completionTokens) => new
+    {
+        prompt_tokens = promptTokens,
+        completion_tokens = completionTokens,
+        total_tokens = promptTokens + completionTokens
+    };
+
+    private static object Error(string message, string type, string? code = null, string? param = null) =>
+        new { error = new { message, type, param, code } };
 }

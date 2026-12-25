@@ -38,6 +38,9 @@ public class KnowledgeController(RudraDbContext db, KnowledgeService knowledge) 
         if (string.IsNullOrWhiteSpace(content))
             return BadRequest(new { message = "File is empty or not plain text." });
 
+        if (!IsPlainText(content))
+            return BadRequest(new { message = "This is not a plain text file. Upload a text or Markdown file." });
+
         var document = await knowledge.AddAsync(Path.GetFileNameWithoutExtension(file.FileName), file.FileName, content, ct);
         return Ok(new { document.Id, document.Title, document.ChunkCount });
     }
@@ -47,6 +50,9 @@ public class KnowledgeController(RudraDbContext db, KnowledgeService knowledge) 
     {
         if (string.IsNullOrWhiteSpace(request.Content))
             return BadRequest(new { message = "Content is required." });
+
+        if (!IsPlainText(request.Content))
+            return BadRequest(new { message = "The content is not plain text." });
 
         var document = await knowledge.AddAsync(
             string.IsNullOrWhiteSpace(request.Title) ? "Pasted note" : request.Title,
@@ -63,6 +69,9 @@ public class KnowledgeController(RudraDbContext db, KnowledgeService knowledge) 
         var deleted = await knowledge.DeleteAsync(id, ct);
         return deleted ? Ok(new { message = "Deleted." }) : NotFound(new { message = "Document not found." });
     }
+
+    /// <summary>Text never holds a NUL character; PDF, Word and image files do. PostgreSQL cannot store it either.</summary>
+    internal static bool IsPlainText(string content) => !content.Contains('\0');
 }
 
 public sealed record AddTextRequest(string? Title, string Content);

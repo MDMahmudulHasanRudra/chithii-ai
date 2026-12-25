@@ -24,8 +24,12 @@ public class ChatController(
     LlamaServerManager manager,
     SettingsService settingsService,
     KnowledgeService knowledge,
-    UsageLogger usageLogger) : ControllerBase
+    UsageLogger usageLogger,
+    ILogger<ChatController> logger) : ControllerBase
 {
+    private const string DefaultTitle = "New chat";
+    private const int MaxTitleLength = 200; // the column limit in RudraDbContext
+
     private static readonly JsonSerializerOptions EventJson = new(JsonSerializerDefaults.Web);
 
     [HttpGet("sessions")]
@@ -93,11 +97,15 @@ public class ChatController(
     {
         Guid? userId = Guid.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out var parsed) ? parsed : null;
 
+        if (request.ModelId is not null && !await db.Models.AnyAsync(m => m.Id == request.ModelId, ct))
+            return BadRequest(new { message = "Model not found." });
+
+        var title = ChatPromptBuilder.CleanName(request.Title, MaxTitleLength);
         var session = new ChatSession
         {
             UserId = userId,
             ModelId = request.ModelId,
-            Title = string.IsNullOrWhiteSpace(request.Title) ? "New chat" : request.Title.Trim()
+            Title = title.Length > 0 ? title : DefaultTitle
         };
 
         db.ChatSessions.Add(session);
@@ -113,7 +121,13 @@ public class ChatController(
             return NotFound(new { message = "Session not found." });
 
         if (request.Title is not null)
-            session.Title = request.Title.Trim();
+        {
+            var title = ChatPromptBuilder.CleanName(request.Title, MaxTitleLength);
+            if (title.Length == 0)
+                return BadRequest(new { message = "The title cannot be empty." });
+
+            session.Title = title;
+        }
 
         if (request.UseKnowledge is not null)
             session.UseKnowledge = request.UseKnowledge.Value;
@@ -141,12 +155,13 @@ public class ChatController(
     [HttpGet("search")]
     public async Task<IActionResult> Search([FromQuery] string q, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(q))
+        var term = q?.Replace("\0", string.Empty).Trim();
+        if (string.IsNullOrEmpty(term))
             return Ok(Array.Empty<object>());
 
-        var term = q.Trim().ToLowerInvariant();
+        var pattern = ContainsPattern(term);
         var results = await db.ChatMessages.AsNoTracking()
-            .Where(m => m.Content.ToLower().Contains(term))
+            .Where(m => EF.Functions.ILike(m.Content, pattern, "\\"))
             .OrderByDescending(m => m.CreatedAt)
             .Take(30)
             .Select(m => new
@@ -163,10 +178,16 @@ public class ChatController(
         return Ok(results);
     }
 
+    /// <summary>ILIKE pattern for the text as typed, with \ as the escape character: % and _ are not wildcards here.</summary>
+    internal static string ContainsPattern(string term) =>
+        "%" + term.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%";
+
     [HttpPost("sessions/{id:guid}/messages")]
     public async Task<IActionResult> SendMessage(Guid id, [FromBody] SendMessageRequest request, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(request.Content))
+        // PostgreSQL text cannot hold NUL.
+        var content = request.Content?.Replace("\0", string.Empty).Trim();
+        if (string.IsNullOrEmpty(content))
             return BadRequest(new { message = "Message is empty." });
 
         var session = await db.ChatSessions.FirstOrDefaultAsync(s => s.Id == id, ct);
@@ -194,62 +215,146 @@ public class ChatController(
 
         var settings = await settingsService.GetAsync(ct);
         var history = await db.ChatMessages.AsNoTracking()
-            .Where(m => m.SessionId == id && m.Role != MessageRole.System)
-            .OrderBy(m => m.CreatedAt)
+            .Where(m => m.SessionId == id && (m.Role == MessageRole.User || m.Role == MessageRole.Assistant))
+            .OrderByDescending(m => m.CreatedAt)
+            .Take(ChatPromptBuilder.MostTurnsThatFit(settings.ContextSize))
+            .Select(m => new { m.Role, m.Content })
             .ToListAsync(ct);
+        history.Reverse();
 
-        var userMessage = new ChatMessage
+        var passages = session.UseKnowledge ? await knowledge.RetrieveAsync(content, ct) : [];
+
+        ChatPrompt prompt;
+        try
         {
-            SessionId = id,
-            Role = MessageRole.User,
-            Content = request.Content.Trim()
-        };
-
-        db.ChatMessages.Add(userMessage);
-        session.UpdatedAt = DateTimeOffset.UtcNow;
-
-        if (session.Title == "New chat")
-            session.Title = userMessage.Content.Length > 60 ? userMessage.Content[..60] : userMessage.Content;
-
-        await db.SaveChangesAsync(ct);
-
-        var turns = new List<ChatTurn>();
-        var systemPrompt = session.SystemPrompt ?? settings.SystemPrompt;
-
-        if (session.UseKnowledge)
+            prompt = ChatPromptBuilder.Build(
+                settings,
+                session.SystemPrompt ?? settings.SystemPrompt,
+                passages,
+                history.Select(m => new ChatTurn(m.Role == MessageRole.User ? "user" : "assistant", m.Content)).ToList(),
+                content);
+        }
+        catch (InvalidOperationException ex)
         {
-            var context = await knowledge.RetrieveAsync(userMessage.Content, ct);
-            if (!string.IsNullOrEmpty(context))
-                systemPrompt += "\n\nUse the following reference material when it is relevant:\n" + context;
+            // Nothing is saved: a question that can never be answered does not belong in the history.
+            return BadRequest(new { message = ex.Message });
         }
 
-        turns.Add(new ChatTurn("system", systemPrompt));
-        foreach (var message in history.TakeLast(20))
-            turns.Add(new ChatTurn(message.Role.ToString().ToLowerInvariant(), message.Content));
-        turns.Add(new ChatTurn("user", userMessage.Content));
-        turns = NormalizeTurns(turns);
+        db.ChatMessages.Add(new ChatMessage { SessionId = id, Role = MessageRole.User, Content = content });
+        session.UpdatedAt = DateTimeOffset.UtcNow;
+
+        if (session.Title == DefaultTitle)
+            session.Title = ChatPromptBuilder.CleanName(content, 60);
+
+        await db.SaveChangesAsync(ct);
 
         var completionRequest = new CompletionRequest
         {
             Model = status.ModelSlug,
-            Messages = turns,
+            Messages = prompt.Turns,
             Temperature = settings.Temperature,
-            MaxTokens = settings.MaxTokens,
+            MaxTokens = prompt.MaxTokens,
             EnableThinking = settings.EnableThinking
         };
 
+        // From here on the response has started: every failure must end as an "error" event.
         Response.Headers.ContentType = "text/event-stream";
         Response.Headers.CacheControl = "no-cache";
         Response.Headers["X-Accel-Buffering"] = "no";
         HttpContext.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()?.DisableBuffering();
 
+        var stopwatch = Stopwatch.StartNew();
+        var answer = await RelayAnswerAsync(llama, completionRequest, Response, logger, ct);
+        stopwatch.Stop();
+
+        var assistant = new ChatMessage
+        {
+            SessionId = id,
+            Role = MessageRole.Assistant,
+            Content = answer.Text,
+            ReasoningContent = answer.Reasoning.Length > 0 ? answer.Reasoning : null,
+            PromptTokens = answer.PromptTokens ?? prompt.Turns.Sum(t => ChatPromptBuilder.EstimateTokens(t.Content)),
+            CompletionTokens = answer.CompletionTokens
+                ?? ChatPromptBuilder.EstimateTokens(answer.Text) + ChatPromptBuilder.EstimateTokens(answer.Reasoning)
+        };
+
+        if (!answer.IsEmpty)
+        {
+            try
+            {
+                // Persist even when the client went away, so the history stays intact.
+                db.ChatMessages.Add(assistant);
+                session.UpdatedAt = DateTimeOffset.UtcNow;
+                await db.SaveChangesAsync(CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                // For example: the chat was deleted in another tab while the model was answering.
+                logger.LogError(ex, "Could not save the chat answer");
+                db.ChangeTracker.Clear();
+                answer = answer with { Error = answer.Error ?? "The answer could not be saved." };
+            }
+        }
+
+        try
+        {
+            await usageLogger.RecordAsync(
+                "/api/chat",
+                answer.StatusCode,
+                assistant.PromptTokens ?? 0,
+                assistant.CompletionTokens ?? 0,
+                (int)stopwatch.ElapsedMilliseconds,
+                userId: session.UserId,
+                modelId: status.ModelId,
+                ct: CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Could not record usage");
+        }
+
+        await WriteLastEventAsync(Response, answer.Error, new
+        {
+            messageId = assistant.Id,
+            promptTokens = assistant.PromptTokens,
+            completionTokens = assistant.CompletionTokens,
+            durationMs = stopwatch.ElapsedMilliseconds,
+            finishReason = answer.FinishReason,
+            trimmed = prompt.Trimmed
+        }, ct);
+
+        return new EmptyResult();
+    }
+
+    /// <summary>What came back from the model. <see cref="Error"/> is text for the user.</summary>
+    internal sealed record ChatAnswer(
+        string Text,
+        string Reasoning,
+        int? PromptTokens,
+        int? CompletionTokens,
+        string? FinishReason,
+        string? Error,
+        int StatusCode)
+    {
+        public bool IsEmpty => Text.Length == 0 && Reasoning.Length == 0;
+    }
+
+    /// <summary>Passes the answer on to the client as it is generated. Never throws: a failure is in the result.</summary>
+    internal static async Task<ChatAnswer> RelayAnswerAsync(
+        LlamaClient llama,
+        CompletionRequest completionRequest,
+        HttpResponse response,
+        ILogger logger,
+        CancellationToken ct)
+    {
         var text = new StringBuilder();
         var reasoning = new StringBuilder();
         int? promptTokens = null;
         int? completionTokens = null;
+        string? finishReason = null;
         string? error = null;
+        var statusCode = 200;
 
-        var stopwatch = Stopwatch.StartNew();
         try
         {
             await foreach (var delta in llama.StreamAsync(completionRequest, ct))
@@ -257,118 +362,65 @@ public class ChatController(
                 if (delta.Reasoning is not null)
                 {
                     reasoning.Append(delta.Reasoning);
-                    await WriteEventAsync("reasoning", delta.Reasoning, ct);
+                    await WriteEventAsync(response, new { type = "reasoning", text = delta.Reasoning }, ct);
                 }
 
                 if (delta.Text is not null)
                 {
                     text.Append(delta.Text);
-                    await WriteEventAsync("delta", delta.Text, ct);
+                    await WriteEventAsync(response, new { type = "delta", text = delta.Text }, ct);
                 }
 
-                promptTokens ??= delta.PromptTokens;
-                completionTokens ??= delta.CompletionTokens;
+                promptTokens = delta.PromptTokens ?? promptTokens;
+                completionTokens = delta.CompletionTokens ?? completionTokens;
+                finishReason = delta.FinishReason ?? finishReason;
             }
+
+            if (text.Length == 0 && reasoning.Length == 0)
+                error = "The model returned an empty answer. Try again.";
+            else if (finishReason is null)
+                error = "The model stopped before the answer was complete. Try again.";
+
+            if (error is not null)
+                statusCode = 502;
         }
-        catch (OperationCanceledException)
+        catch (Exception) when (ct.IsCancellationRequested)
         {
             // Client disconnected; keep whatever was generated.
         }
-        catch (LlamaException ex)
+        catch (Exception ex)
         {
-            error = ex.Message;
-        }
-        catch (HttpRequestException ex)
-        {
-            error = "Inference server is unreachable: " + ex.Message;
+            logger.LogError(ex, "Chat answer failed");
+            error = ChatPromptBuilder.PlainError(ex);
+            statusCode = ChatPromptBuilder.IsContextOverflow(ex) ? 400 : 502;
         }
 
-        stopwatch.Stop();
-
-        var assistant = new ChatMessage
-        {
-            SessionId = id,
-            Role = MessageRole.Assistant,
-            Content = text.ToString(),
-            ReasoningContent = reasoning.Length > 0 ? reasoning.ToString() : null,
-            PromptTokens = promptTokens ?? EstimateTokens(string.Concat(turns.Select(t => t.Content))),
-            CompletionTokens = completionTokens ?? EstimateTokens(text.ToString())
-        };
-
-        if (assistant.Content.Length > 0 || assistant.ReasoningContent is not null)
-        {
-            // Persist even when the client went away, so the history stays intact.
-            db.ChatMessages.Add(assistant);
-            session.UpdatedAt = DateTimeOffset.UtcNow;
-            await db.SaveChangesAsync(CancellationToken.None);
-        }
-
-        await usageLogger.RecordAsync(
-            "/api/chat",
-            error is null ? 200 : 502,
-            assistant.PromptTokens ?? 0,
-            assistant.CompletionTokens ?? 0,
-            (int)stopwatch.ElapsedMilliseconds,
-            userId: session.UserId,
-            modelId: session.ModelId,
-            ct: CancellationToken.None);
-
-        if (error is not null)
-        {
-            await WriteEventAsync("error", error, CancellationToken.None);
-        }
-        else
-        {
-            await WriteEventAsync("done", new
-            {
-                messageId = assistant.Id,
-                promptTokens = assistant.PromptTokens,
-                completionTokens = assistant.CompletionTokens,
-                durationMs = stopwatch.ElapsedMilliseconds
-            }, CancellationToken.None);
-        }
-
-        return new EmptyResult();
+        return new ChatAnswer(
+            text.ToString(), reasoning.ToString(), promptTokens, completionTokens, finishReason, error, statusCode);
     }
 
-    private async Task WriteEventAsync(string type, string payload, CancellationToken ct)
+    /// <summary>Ends the stream with "error" or "done". Writes nothing when the client is gone.</summary>
+    internal static async Task WriteLastEventAsync(HttpResponse response, string? error, object done, CancellationToken ct)
     {
-        var json = JsonSerializer.Serialize(new { type, text = payload }, EventJson);
-        await Response.WriteAsync($"data: {json}\n\n", ct);
-        await Response.Body.FlushAsync(ct);
-    }
+        if (ct.IsCancellationRequested)
+            return;
 
-    private async Task WriteEventAsync(string type, object payload, CancellationToken ct)
-    {
-        var json = JsonSerializer.Serialize(new { type, payload }, EventJson);
-        await Response.WriteAsync($"data: {json}\n\n", ct);
-        await Response.Body.FlushAsync(ct);
-    }
-
-    /// <summary>
-    /// Some chat templates (Gemma 3 in particular) require strictly alternating roles.
-    /// Failed requests leave unanswered user turns behind, so drop stale prompts and
-    /// merge any other consecutive same-role messages before calling the model.
-    /// </summary>
-    private static List<ChatTurn> NormalizeTurns(List<ChatTurn> turns)
-    {
-        var normalized = new List<ChatTurn>();
-        foreach (var turn in turns)
+        try
         {
-            if (normalized.Count > 0 && normalized[^1].Role == turn.Role)
-            {
-                normalized[^1] = turn.Role == "user"
-                    ? turn // keep only the latest unanswered prompt
-                    : new ChatTurn(turn.Role, normalized[^1].Content + "\n\n" + turn.Content);
-            }
+            if (error is not null)
+                await WriteEventAsync(response, new { type = "error", text = error }, ct);
             else
-            {
-                normalized.Add(turn);
-            }
+                await WriteEventAsync(response, new { type = "done", payload = done }, ct);
         }
-
-        return normalized;
+        catch (Exception ex) when (ex is OperationCanceledException or IOException)
+        {
+            // The client left at the last moment.
+        }
     }
 
-    private static int EstimateTokens(string value) => Math.Max(1, value.Length / 4);
+    private static async Task WriteEventAsync(HttpResponse response, object data, CancellationToken ct)
+    {
+        await response.WriteAsync($"data: {JsonSerializer.Serialize(data, EventJson)}\n\n", ct);
+        await response.Body.FlushAsync(ct);
+    }
 }
