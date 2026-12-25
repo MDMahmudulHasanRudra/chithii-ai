@@ -1,0 +1,7 @@
+# LF in the repository. Files that run inside Linux containers keep LF in every checkout.
+* text=auto
+
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+Dockerfile text eol=lf

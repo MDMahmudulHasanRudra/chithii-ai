@@ -1,5 +1,7 @@
 # --- Secrets ---
 .env
+.env.*
+!.env.example
 *.local.env
 
 # --- Models (never commit weights) ---

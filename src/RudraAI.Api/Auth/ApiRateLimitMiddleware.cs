@@ -1,46 +1,31 @@
-using Microsoft.Extensions.Caching.Memory;
+using RudraAI.Api.Infrastructure;
 
 namespace RudraAI.Api.Auth;
 
-/// <summary>Fixed-window per-minute limit for /v1 traffic, driven by the API key's rate_limit claim.</summary>
-public sealed class ApiRateLimitMiddleware(RequestDelegate next, IMemoryCache cache)
+/// <summary>
+/// Fixed-window per-minute limit for /v1 traffic, driven by the API key's rate_limit claim.
+/// Must run after UseAuthorization: the "ApiKey" scheme only authenticates there.
+/// </summary>
+public sealed class ApiRateLimitMiddleware(RequestDelegate next, WindowCounter counter)
 {
-    private sealed class Counter
-    {
-        public int Count;
-    }
-
     public async Task InvokeAsync(HttpContext context)
     {
-        if (!context.Request.Path.StartsWithSegments("/v1"))
-        {
-            await next(context);
-            return;
-        }
-
         var limitClaim = context.User.FindFirst("rate_limit")?.Value;
-        if (!int.TryParse(limitClaim, out var limit) || limit <= 0)
+        if (!context.Request.Path.StartsWithSegments("/v1")
+            || !int.TryParse(limitClaim, out var limit)
+            || limit <= 0)
         {
             await next(context);
             return;
         }
 
         var keyId = context.User.FindFirst("api_key_id")?.Value ?? "anonymous";
-        var window = DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 60;
-        var counter = cache.GetOrCreate($"rate:{keyId}:{window}", entry =>
+        if (counter.Hit($"rate:{keyId}", limit, TimeSpan.FromMinutes(1)) is { } wait)
         {
-            entry.AbsoluteExpirationRelativeToNow = TimeSpan.FromSeconds(70);
-            return new Counter();
-        })!;
-
-        if (Interlocked.Increment(ref counter.Count) > limit)
-        {
+            var seconds = WindowCounter.Seconds(wait);
             context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
-            context.Response.Headers.RetryAfter = "60";
-            await context.Response.WriteAsJsonAsync(new
-            {
-                error = new { message = "Rate limit exceeded.", type = "rate_limit_error" }
-            });
+            context.Response.Headers.RetryAfter = seconds.ToString();
+            await ApiErrors.WriteAsync(context, $"Rate limit exceeded. Try again in {seconds} s.");
             return;
         }
 
