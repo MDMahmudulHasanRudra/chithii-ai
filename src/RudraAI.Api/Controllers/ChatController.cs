@@ -245,7 +245,7 @@ public class ChatController(
         session.UpdatedAt = DateTimeOffset.UtcNow;
 
         if (session.Title == DefaultTitle)
-            session.Title = ChatPromptBuilder.CleanName(content, 60);
+            session.Title = ChatPromptBuilder.TitleFor(content);
 
         await db.SaveChangesAsync(ct);
 

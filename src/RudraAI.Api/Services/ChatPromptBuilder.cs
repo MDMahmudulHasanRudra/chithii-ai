@@ -258,6 +258,18 @@ internal static class ChatPromptBuilder
     public static string CleanName(string? text, int maxLength) =>
         Cut((text ?? string.Empty).Replace("\0", string.Empty).Trim(), maxLength).TrimEnd();
 
+    /// <summary>The start of the first message, on one line and cut between two words.</summary>
+    public static string TitleFor(string message)
+    {
+        const int longest = 60;
+        var line = string.Join(' ', CleanName(message, 400).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        if (line.Length <= longest)
+            return line;
+
+        var end = line.LastIndexOf(' ', longest - 1);
+        return Cut(line, end >= longest / 2 ? end : longest - 1) + "…";
+    }
+
     /// <summary>llama.cpp: "request (2261 tokens) exceeds the available context size", type exceed_context_size_error.</summary>
     public static bool IsContextOverflow(Exception exception) =>
         exception is LlamaException

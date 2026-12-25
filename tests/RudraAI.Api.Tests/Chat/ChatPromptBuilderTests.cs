@@ -200,6 +200,15 @@ public class ChatPromptBuilderTests
     }
 
     [Fact]
+    public void Chat_titles_end_between_two_words()
+    {
+        Assert.Equal("Hello there", ChatPromptBuilder.TitleFor(" Hello\n\nthere "));
+        Assert.Equal("Write a Python function that reverses a string, then list…",
+            ChatPromptBuilder.TitleFor("Write a Python function that reverses a string, then list two tips as bullet points."));
+        Assert.Equal(60, ChatPromptBuilder.TitleFor(new string('x', 500)).Length);
+    }
+
+    [Fact]
     public void Errors_from_llama_cpp_are_shown_without_json()
     {
         var overflow = new LlamaException(400, FakeLlama.OverflowBody);
