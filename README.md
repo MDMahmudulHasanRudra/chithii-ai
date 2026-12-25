@@ -196,7 +196,9 @@ GPU layers only take effect on the next model load.
   the loaded model; a full build runs at the model's token rate (~6 tok/s for Qwen3-8B here).
 - Token counts for streamed answers come from llama.cpp's `usage` chunk; when absent they
   are estimated as `characters / 4`.
-- HTTP only. Put a TLS-terminating reverse proxy in front, then set
-  `CookieSecurePolicy.Always` for the auth cookie.
+- HTTP only. Put a TLS-terminating reverse proxy in front, then set `Auth__SecureCookie=true`. With it
+  on, the first start also needs `Admin__InitialPassword`, so `admin` / `admin` never exists on a server.
+- For Chithii (or any app that sends long instructions), set **Context size ≥ 8192**; the default 2048
+  is too small.
 - Default credentials are `admin` / `admin` until changed — do not expose the console
   publicly with them.
