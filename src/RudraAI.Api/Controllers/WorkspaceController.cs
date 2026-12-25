@@ -307,7 +307,7 @@ public class WorkspaceController(
             }
 
             Response.Headers.ContentType = "text/event-stream";
-            Response.Headers.CacheControl = "no-cache";
+            Response.Headers.CacheControl = "no-cache, no-transform";
             Response.Headers["X-Accel-Buffering"] = "no";
             HttpContext.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()?.DisableBuffering();
 
