@@ -3,10 +3,14 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading.Channels;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Filters;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using RudraAI.Api.Data;
 using RudraAI.Api.Entities;
+using RudraAI.Api.Options;
 using RudraAI.Api.Services;
 
 namespace RudraAI.Api.Controllers;
@@ -17,9 +21,25 @@ public sealed record RenameWorkspaceFileRequest(string Path, string To, string? 
 public sealed record StartWorkspaceRunRequest(string ProjectPath, string Prompt, string? Mode);
 public sealed record UpdateWorkspacePlanRequest(List<WorkspacePlanItem> Files);
 
+/// <summary>Refuses a body that is far larger than any allowed file before it is read into memory.</summary>
+internal sealed class WorkspaceBodyLimit(IOptions<WorkspaceOptions> options) : IResourceFilter
+{
+    public void OnResourceExecuting(ResourceExecutingContext context)
+    {
+        // JSON can write one character as six (\u0001). The exact limit is checked when the file is written.
+        if (context.HttpContext.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } feature)
+            feature.MaxRequestBodySize = options.Value.MaxFileBytes * 6 + 65_536;
+    }
+
+    public void OnResourceExecuted(ResourceExecutedContext context)
+    {
+    }
+}
+
 [ApiController]
 [Route("api/workspace")]
 [Authorize(Policy = "WorkspaceAdmin")]
+[TypeFilter<WorkspaceBodyLimit>]
 public class WorkspaceController(
     WorkspaceFileService files,
     WorkspacePathResolver paths,
@@ -130,6 +150,10 @@ public class WorkspaceController(
                     "Raise Context size in Settings and reload the model.");
             }
 
+            // The model has to hold the request, the project files and its answer at the same time.
+            if (WorkspacePromptBuilder.EstimateTokens(request.Prompt) > appSettings.ContextSize / 4)
+                throw new WorkspaceException(400, "The request is too long for the model's context. Shorten it, or split it into several runs.");
+
             var active = await db.WorkspaceRuns.AnyAsync(r => r.ProjectPath == project
                 && (r.Status == WorkspaceRunStatus.Queued
                     || r.Status == WorkspaceRunStatus.Planning
@@ -213,6 +237,8 @@ public class WorkspaceController(
 
             if (items.Count == 0)
                 throw new WorkspaceException(400, "The plan needs at least one file.");
+            if (items.Count > paths.Options.MaxFilesPerBuild)
+                throw new WorkspaceException(400, $"The plan can have at most {paths.Options.MaxFilesPerBuild} files.");
 
             run.PlanJson = JsonSerializer.Serialize(items, EventJson);
             await db.SaveChangesAsync(ct);
@@ -225,10 +251,9 @@ public class WorkspaceController(
         var run = await db.WorkspaceRuns.AsNoTracking().FirstOrDefaultAsync(r => r.Id == id, ct)
             ?? throw new WorkspaceException(404, "Run not found.");
 
-        if (run.Status != WorkspaceRunStatus.AwaitingPlanApproval)
+        if (run.Status != WorkspaceRunStatus.AwaitingPlanApproval || run.PlanJson is null || !registry.ApprovePlan(id, run.PlanJson))
             throw new WorkspaceException(409, "This run is not waiting for a plan.");
 
-        registry.ApprovePlan(id);
         return Ok(new { message = "Plan approved." });
     });
 
@@ -238,18 +263,27 @@ public class WorkspaceController(
         var run = await db.WorkspaceRuns.FirstOrDefaultAsync(r => r.Id == id, ct)
             ?? throw new WorkspaceException(404, "Run not found.");
 
-        if (run.Status is WorkspaceRunStatus.Completed or WorkspaceRunStatus.Failed or WorkspaceRunStatus.Cancelled)
-            return Ok(new { message = "Run already finished." });
-
-        if (run.Status == WorkspaceRunStatus.Queued)
+        // An executing run records its own end. A run that is still queued, or was left over, has to be ended here.
+        if (!registry.Cancel(id))
         {
+            // It may have finished after it was read above.
+            if (IsTerminal(await db.WorkspaceRuns.AsNoTracking().Where(r => r.Id == id).Select(r => r.Status).FirstAsync(ct)))
+                return Ok(new { message = "Run already finished." });
+
             run.Status = WorkspaceRunStatus.Cancelled;
             run.Error = "Cancelled.";
             run.CompletedAt = DateTimeOffset.UtcNow;
             await db.SaveChangesAsync(ct);
+
+            // Ask again: the worker may have started it a moment ago, before the new status was saved.
+            if (!registry.Cancel(id))
+            {
+                registry.Publish(id, new WorkspaceEvent("state", new { status = "Cancelled", error = "Cancelled." }));
+                registry.Publish(id, new WorkspaceEvent("done", new { status = "Cancelled" }));
+                registry.Complete(id);
+            }
         }
 
-        registry.Cancel(id);
         return Ok(new { message = "Stopping the run." });
     });
 
@@ -268,6 +302,7 @@ public class WorkspaceController(
             if (run is null)
             {
                 Response.StatusCode = 404;
+                await Response.WriteAsJsonAsync(new { message = "Run not found." }, ct);
                 return;
             }
 
@@ -275,6 +310,10 @@ public class WorkspaceController(
             Response.Headers.CacheControl = "no-cache";
             Response.Headers["X-Accel-Buffering"] = "no";
             HttpContext.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()?.DisableBuffering();
+
+            // The stream was opened before the steps were read, so nothing is missed in between.
+            // A step that is in both is sent only once.
+            var lastStep = run.Steps.Count == 0 ? -1 : run.Steps.Max(s => s.Index);
 
             await WriteEventAsync(new WorkspaceEvent("snapshot", new
             {
@@ -311,7 +350,8 @@ public class WorkspaceController(
                         continue;
                     }
 
-                    await WriteEventAsync(ev, ct);
+                    if (ev.StepIndex is not int index || index > lastStep)
+                        await WriteEventAsync(ev, ct);
                 }
             }
             catch (OperationCanceledException)
@@ -405,17 +445,9 @@ public class WorkspaceController(
         {
             return action();
         }
-        catch (WorkspaceException ex)
+        catch (Exception ex) when (ex is WorkspaceException or IOException or UnauthorizedAccessException)
         {
-            return StatusCode(ex.StatusCode, new { message = ex.Message });
-        }
-        catch (IOException ex)
-        {
-            return StatusCode(500, new { message = ex.Message });
-        }
-        catch (UnauthorizedAccessException ex)
-        {
-            return StatusCode(403, new { message = ex.Message });
+            return Failure(ex);
         }
     }
 
@@ -425,17 +457,19 @@ public class WorkspaceController(
         {
             return await action();
         }
-        catch (WorkspaceException ex)
+        catch (Exception ex) when (ex is WorkspaceException or IOException or UnauthorizedAccessException)
         {
-            return StatusCode(ex.StatusCode, new { message = ex.Message });
+            return Failure(ex);
         }
-        catch (IOException ex)
+        catch (DbUpdateException)
         {
-            return StatusCode(500, new { message = ex.Message });
+            return StatusCode(500, new { message = "The change could not be saved in the database, so nothing was changed." });
         }
-        catch (UnauthorizedAccessException ex)
-        {
-            return StatusCode(403, new { message = ex.Message });
-        }
+    }
+
+    private ObjectResult Failure(Exception ex)
+    {
+        var (status, message) = paths.Describe(ex);
+        return StatusCode(status, new { message });
     }
 }

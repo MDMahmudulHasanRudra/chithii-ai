@@ -75,6 +75,13 @@ public class WorkspaceFiles(
         return $"{project}/{relative}";
     }
 
+    internal bool FileExists(string workspacePath) => File.Exists(paths.Resolve(workspacePath));
+
+    internal bool FolderExists(string workspacePath) => Directory.Exists(paths.Resolve(workspacePath));
+
+    /// <inheritdoc cref="WorkspacePathResolver.Describe"/>
+    internal (int StatusCode, string Message) Describe(Exception ex) => paths.Describe(ex);
+
     public IReadOnlyList<WorkspaceEntry> List(string? workspacePath, bool directoriesOnly = false)
     {
         var absolute = paths.Resolve(workspacePath);

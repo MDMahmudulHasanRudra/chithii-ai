@@ -107,7 +107,12 @@ internal sealed class WorkspaceFixture : IDisposable
     {
         // Remove links on their own first: a recursive delete stops at a junction on Windows.
         foreach (var link in _links)
-            Directory.Delete(link);
+        {
+            if (OperatingSystem.IsWindows())
+                Directory.Delete(link);
+            else
+                File.Delete(link);
+        }
         Directory.Delete(_base, recursive: true);
     }
 }

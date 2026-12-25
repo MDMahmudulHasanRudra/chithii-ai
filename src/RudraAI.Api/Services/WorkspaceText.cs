@@ -72,6 +72,21 @@ internal sealed record WorkspaceText(Encoding Encoding, byte[] Mark, bool Crlf)
         return value[..(limit > 0 && char.IsHighSurrogate(value[limit - 1]) ? limit - 1 : limit)];
     }
 
+    /// <summary>Shortens text to a number of UTF-8 bytes, without cutting a character in half.</summary>
+    public static string CutBytes(string value, int limit)
+    {
+        var used = 0;
+        for (var i = 0; i < value.Length;)
+        {
+            var length = char.IsSurrogatePair(value, i) ? 2 : 1;
+            used += System.Text.Encoding.UTF8.GetByteCount(value.AsSpan(i, length));
+            if (used > limit)
+                return value[..i];
+            i += length;
+        }
+        return value;
+    }
+
     /// <summary>Makes text safe for a database column of the given length, the ellipsis included.</summary>
     public static string Fit(string value, int limit)
     {

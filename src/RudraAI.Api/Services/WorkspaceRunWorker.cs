@@ -11,42 +11,42 @@ public sealed class WorkspaceRunWorker(
     IServiceScopeFactory scopes,
     ILogger<WorkspaceRunWorker> logger) : BackgroundService
 {
+    // Requests are served while the sweep below runs, so it must leave newer runs alone.
+    private readonly DateTimeOffset _startedAt = DateTimeOffset.UtcNow;
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await MarkInterruptedRunsAsync(stoppingToken);
 
         await foreach (var runId in queue.Reader.ReadAllAsync(stoppingToken))
         {
-            if (registry.IsTerminal(runId))
-                continue;
-
-            if (!await IsStillQueuedAsync(runId))
-            {
-                registry.Publish(runId, new WorkspaceEvent("done", new { status = "Cancelled" }));
-                registry.Complete(runId);
-                continue;
-            }
-
-            var token = registry.Begin(runId, stoppingToken);
-
             try
             {
+                // Everything is inside the try: one database error here would otherwise stop the whole API.
+                if (!await IsStillQueuedAsync(runId))
+                {
+                    registry.Publish(runId, new WorkspaceEvent("done", new { status = "Cancelled" }));
+                    continue;
+                }
+
+                var token = registry.Begin(runId, stoppingToken);
                 using var scope = scopes.CreateScope();
                 var agent = scope.ServiceProvider.GetRequiredService<WorkspaceAgentService>();
                 await agent.RunAsync(runId, token);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
-                await FailAsync(runId, "Interrupted because the API stopped.");
+                await EndAsync(runId, WorkspaceRunStatus.Failed, "Interrupted because the API stopped.");
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (registry.IsCancelled(runId))
             {
-                // The agent records its own cancellation state.
+                // Stopped before the agent took over; later it records this itself.
+                await EndAsync(runId, WorkspaceRunStatus.Cancelled, "Cancelled.");
             }
             catch (Exception ex)
             {
                 logger.LogError(ex, "Workspace run {RunId} crashed", runId);
-                await FailAsync(runId, "The run failed: " + ex.Message);
+                await EndAsync(runId, WorkspaceRunStatus.Failed, "The run failed. See the API log for details.");
             }
             finally
             {
@@ -73,10 +73,11 @@ public sealed class WorkspaceRunWorker(
             using var scope = scopes.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<RudraDbContext>();
             var stale = await db.WorkspaceRuns
-                .Where(r => r.Status == WorkspaceRunStatus.Queued
-                            || r.Status == WorkspaceRunStatus.Planning
-                            || r.Status == WorkspaceRunStatus.AwaitingPlanApproval
-                            || r.Status == WorkspaceRunStatus.Running)
+                .Where(r => r.CreatedAt < _startedAt
+                            && (r.Status == WorkspaceRunStatus.Queued
+                                || r.Status == WorkspaceRunStatus.Planning
+                                || r.Status == WorkspaceRunStatus.AwaitingPlanApproval
+                                || r.Status == WorkspaceRunStatus.Running))
                 .ToListAsync(ct);
 
             foreach (var run in stale)
@@ -98,7 +99,7 @@ public sealed class WorkspaceRunWorker(
         }
     }
 
-    private async Task FailAsync(Guid runId, string message)
+    private async Task EndAsync(Guid runId, WorkspaceRunStatus status, string message)
     {
         try
         {
@@ -108,16 +109,16 @@ public sealed class WorkspaceRunWorker(
             if (run is null)
                 return;
 
-            run.Status = WorkspaceRunStatus.Failed;
+            run.Status = status;
             run.Error = message;
             run.CompletedAt = DateTimeOffset.UtcNow;
             await db.SaveChangesAsync();
-            registry.Publish(runId, new WorkspaceEvent("state", new { status = "Failed", error = message }));
-            registry.Publish(runId, new WorkspaceEvent("done", new { status = "Failed", error = message }));
+            registry.Publish(runId, new WorkspaceEvent("state", new { status = status.ToString(), error = message }));
+            registry.Publish(runId, new WorkspaceEvent("done", new { status = status.ToString(), error = message }));
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "Could not record failure for workspace run {RunId}", runId);
+            logger.LogWarning(ex, "Could not record the end of workspace run {RunId}", runId);
         }
     }
 }
