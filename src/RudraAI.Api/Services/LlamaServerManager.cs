@@ -15,9 +15,24 @@ public sealed record AppSettings(
     double Temperature,
     int MaxTokens,
     bool EnableThinking,
-    string SystemPrompt)
+    string SystemPrompt,
+    string ResponseLanguage)
 {
-    public static AppSettings Default => new(2048, 99, 4, 0.7, 512, false, "You are Rudra AI, a helpful assistant.");
+    /// <summary>Always answer in English unless the user asks for another language.</summary>
+    public const string EnglishFirst = "en";
+
+    /// <summary>Answer in whatever language the user writes in.</summary>
+    public const string MatchUser = "auto";
+
+    public static AppSettings Default => new(
+        ContextSize: 8192,
+        GpuLayers: 99,
+        Threads: 4,
+        Temperature: 0.7,
+        MaxTokens: 1024,
+        EnableThinking: false,
+        SystemPrompt: "You are Rudra AI, a helpful assistant.",
+        ResponseLanguage: EnglishFirst);
 }
 
 /// <summary>Settings persisted as rows in SystemSettings so the admin UI can change them at runtime.</summary>
@@ -31,7 +46,8 @@ public sealed class SettingsService(RudraDbContext db)
         ["temperature"] = "temperature",
         ["maxTokens"] = "maxTokens",
         ["enableThinking"] = "enableThinking",
-        ["systemPrompt"] = "systemPrompt"
+        ["systemPrompt"] = "systemPrompt",
+        ["responseLanguage"] = "responseLanguage"
     };
 
     public async Task<AppSettings> GetAsync(CancellationToken ct)
@@ -55,7 +71,8 @@ public sealed class SettingsService(RudraDbContext db)
             Temperature: Double("temperature", d.Temperature),
             MaxTokens: Int("maxTokens", d.MaxTokens),
             EnableThinking: Bool("enableThinking", d.EnableThinking),
-            SystemPrompt: rows.TryGetValue("systemPrompt", out var sp) ? sp : d.SystemPrompt);
+            SystemPrompt: rows.TryGetValue("systemPrompt", out var sp) ? sp : d.SystemPrompt,
+            ResponseLanguage: rows.TryGetValue("responseLanguage", out var lang) ? lang : d.ResponseLanguage);
     }
 
     public async Task<AppSettings> UpdateAsync(AppSettings settings, CancellationToken ct)
@@ -83,6 +100,7 @@ public sealed class SettingsService(RudraDbContext db)
         Set("maxTokens", settings.MaxTokens.ToString());
         Set("enableThinking", settings.EnableThinking.ToString());
         Set("systemPrompt", settings.SystemPrompt);
+        Set("responseLanguage", settings.ResponseLanguage);
 
         await db.SaveChangesAsync(ct);
         return settings;
@@ -95,9 +113,12 @@ public sealed record InferenceStatus(
     Guid? ModelId,
     int Port,
     int? Pid,
-    DateTimeOffset? StartedAt)
+    DateTimeOffset? StartedAt,
+    bool Ready = false,
+    string? LastError = null)
 {
-    public static InferenceStatus Stopped(int port) => new(false, null, null, port, null, null);
+    public static InferenceStatus Stopped(int port, string? lastError = null) =>
+        new(false, null, null, port, null, null, false, lastError);
 }
 
 /// <summary>
@@ -123,7 +144,7 @@ public sealed class LlamaServerManager(
         {
             lock (_log)
             {
-                return _status with { Running = _process is { HasExited: false } };
+                return _status with { Running = _process is { HasExited: false }, Ready = _ready };
             }
         }
     }

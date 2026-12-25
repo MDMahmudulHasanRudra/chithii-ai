@@ -11,7 +11,8 @@ public sealed record UpdateSettingsRequest(
     double Temperature,
     int MaxTokens,
     bool EnableThinking,
-    string SystemPrompt);
+    string SystemPrompt,
+    string? ResponseLanguage);
 
 [ApiController]
 [Route("api/settings")]
@@ -40,7 +41,8 @@ public class SettingsController(SettingsService settings) : ControllerBase
             request.Temperature,
             request.MaxTokens,
             request.EnableThinking,
-            request.SystemPrompt), ct);
+            request.SystemPrompt,
+            request.ResponseLanguage ?? AppSettings.EnglishFirst), ct);
 
         return Ok(updated);
     }

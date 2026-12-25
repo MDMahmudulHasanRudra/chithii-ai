@@ -17,6 +17,10 @@ export type InferenceStatus = {
   port: number;
   pid: number | null;
   startedAt: string | null;
+  /** False while the weights are still loading. */
+  ready: boolean;
+  /** Why the last load failed, if it did. */
+  lastError: string | null;
 };
 
 export type ChatSession = {
@@ -71,6 +75,20 @@ export type AppSettings = {
   maxTokens: number;
   enableThinking: boolean;
   systemPrompt: string;
+  /** "en" answers in English by default; "auto" follows the user's language. */
+  responseLanguage: "en" | "auto";
+};
+
+/** Payload of the final "done" event of a chat stream. */
+export type ChatDone = {
+  messageId: string;
+  promptTokens: number;
+  completionTokens: number;
+  durationMs: number;
+  /** "length" means the answer hit the token limit and was cut off. */
+  finishReason: "stop" | "length";
+  /** True when older messages were left out so the prompt fits the context. */
+  trimmed: boolean;
 };
 
 export type Dashboard = {
