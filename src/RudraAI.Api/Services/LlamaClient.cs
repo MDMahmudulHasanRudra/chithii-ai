@@ -18,9 +18,9 @@ public sealed class CompletionRequest
     public bool EnableThinking { get; init; }
 }
 
-public sealed record CompletionResult(string Content, string? Reasoning, int PromptTokens, int CompletionTokens);
+public sealed record CompletionResult(string Content, string? Reasoning, int PromptTokens, int CompletionTokens, string FinishReason = "stop");
 
-public sealed record StreamDelta(string? Text, string? Reasoning, int? PromptTokens = null, int? CompletionTokens = null);
+public sealed record StreamDelta(string? Text, string? Reasoning, int? PromptTokens = null, int? CompletionTokens = null, string? FinishReason = null);
 
 /// <summary>HTTP client for the local llama.cpp server (OpenAI-compatible surface).</summary>
 public sealed class LlamaClient(HttpClient http)
@@ -88,7 +88,8 @@ public sealed class LlamaClient(HttpClient http)
             completionTokens = usage.TryGetProperty("completion_tokens", out var ctk) ? ctk.GetInt32() : 0;
         }
 
-        return new CompletionResult(content, reasoning, promptTokens, completionTokens);
+        // "length" means the answer was cut off. Callers rely on it to avoid using half an answer.
+        return new CompletionResult(content, reasoning, promptTokens, completionTokens, FinishReasonOf(choice) ?? "stop");
     }
 
     /// <summary>Streams deltas from llama-server, exposing text and reasoning separately.</summary>
@@ -146,8 +147,10 @@ public sealed class LlamaClient(HttpClient http)
                     var text = d.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : null;
                     var reasoning = d.TryGetProperty("reasoning_content", out var r) && r.ValueKind == JsonValueKind.String ? r.GetString() : null;
 
-                    if (text is not null || reasoning is not null)
-                        delta = new StreamDelta(text, reasoning, promptTokens, completionTokens);
+                    var finish = FinishReasonOf(choices[0]);
+
+                    if (text is not null || reasoning is not null || finish is not null)
+                        delta = new StreamDelta(text, reasoning, promptTokens, completionTokens, finish);
                 }
                 else if (promptTokens is not null || completionTokens is not null)
                 {
@@ -165,6 +168,9 @@ public sealed class LlamaClient(HttpClient http)
 
         // llama.cpp sends final usage with the last chunk in some builds; nothing to emit here.
     }
+
+    private static string? FinishReasonOf(JsonElement choice) =>
+        choice.TryGetProperty("finish_reason", out var reason) && reason.ValueKind == JsonValueKind.String ? reason.GetString() : null;
 
     private static JsonObject BuildPayload(CompletionRequest request, bool stream)
     {

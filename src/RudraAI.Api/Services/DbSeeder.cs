@@ -15,10 +15,16 @@ public static class DbSeeder
 
         if (!await db.Users.AnyAsync(ct))
         {
+            // On a server the first password comes from the environment, so admin/admin never exists there.
+            var configuration = services.GetRequiredService<IConfiguration>();
+            var password = configuration["Admin:InitialPassword"];
+            if (configuration.GetValue("Auth:SecureCookie", false) && string.IsNullOrWhiteSpace(password))
+                throw new InvalidOperationException("Set Admin__InitialPassword before the first start on a public address.");
+
             db.Users.Add(new User
             {
                 Username = DefaultUsername,
-                PasswordHash = PasswordHasher.Hash(DefaultPassword),
+                PasswordHash = PasswordHasher.Hash(string.IsNullOrWhiteSpace(password) ? DefaultPassword : password),
                 Role = UserRole.Admin,
                 IsActive = true
             });

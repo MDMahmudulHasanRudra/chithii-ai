@@ -84,8 +84,8 @@ builder.Services
         options.Cookie.Name = "rudra_auth";
         options.Cookie.HttpOnly = true;
         options.Cookie.SameSite = SameSiteMode.Lax;
-        // Set to Always once the app is served over HTTPS.
-        options.Cookie.SecurePolicy = CookieSecurePolicy.None;
+        // Auth__SecureCookie=true once the app is served over HTTPS.
+        options.Cookie.SecurePolicy = builder.Configuration.GetValue("Auth:SecureCookie", false) ? CookieSecurePolicy.Always : CookieSecurePolicy.None;
         options.ExpireTimeSpan = TimeSpan.FromDays(7);
         options.SlidingExpiration = true;
         options.Events = new CookieAuthenticationEvents

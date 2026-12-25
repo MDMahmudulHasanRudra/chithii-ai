@@ -142,7 +142,7 @@ public class OpenAiCompatController(
                             content = result.Content,
                             reasoning_content = result.Reasoning
                         },
-                        finish_reason = "stop"
+                        finish_reason = result.FinishReason
                     }
                 },
                 usage = new
@@ -177,8 +177,9 @@ public class OpenAiCompatController(
         var text = new StringBuilder();
         int? promptTokens = null;
         int? completionTokens = null;
+        string? finishReason = null;
 
-        async Task WriteChunkAsync(object delta, string? finishReason)
+        async Task WriteChunkAsync(object delta, string? finish)
         {
             var payload = new
             {
@@ -186,7 +187,7 @@ public class OpenAiCompatController(
                 @object = "chat.completion.chunk",
                 created,
                 model = completionRequest.Model,
-                choices = new[] { new { index = 0, delta, finish_reason = finishReason } }
+                choices = new[] { new { index = 0, delta, finish_reason = finish } }
             };
 
             await Response.WriteAsync($"data: {JsonSerializer.Serialize(payload, Json)}\n\n", ct);
@@ -210,9 +211,10 @@ public class OpenAiCompatController(
 
                 promptTokens ??= chunk.PromptTokens;
                 completionTokens ??= chunk.CompletionTokens;
+                finishReason = chunk.FinishReason ?? finishReason;
             }
 
-            await WriteChunkAsync(new { }, "stop");
+            await WriteChunkAsync(new { }, finishReason ?? "stop");
             await Response.WriteAsync("data: [DONE]\n\n", ct);
             await Response.Body.FlushAsync(ct);
         }
