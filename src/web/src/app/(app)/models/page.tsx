@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, formatBytes, relativeTime } from "@/lib/api";
 import type { Dashboard, Model } from "@/lib/types";
 import { ConfirmDialog } from "@/components/admin/Dialog";
+import { HubPanel } from "@/components/admin/HubPanel";
 import {
   Loading,
   LoadFailed,
@@ -40,6 +41,7 @@ export default function ModelsPage() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [risky, setRisky] = useState<Model | null>(null);
+  const [removing, setRemoving] = useState<Model | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const { upload, start, cancel } = useModelUpload((result) => {
@@ -87,6 +89,15 @@ export default function ModelsPage() {
     }
   }
 
+  async function remove(model: Model) {
+    setError(null);
+    setNotice(null);
+    const result = await api<{ message: string }>(`/api/models/${model.id}`, { method: "DELETE" });
+    setNotice(result.message);
+    void registry.refresh();
+    void host.refresh();
+  }
+
   async function choose(file: File) {
     setError(null);
     setNotice(null);
@@ -108,7 +119,7 @@ export default function ModelsPage() {
       <PageHeader
         eyebrow="inference"
         title="Models"
-        description="Choose the model that answers. One model runs at a time; loading another one replaces it."
+        description="Choose the model that answers, or add a new one. One model runs at a time."
         actions={
           <>
             <button type="button" className={btn.ghost} onClick={() => void scan()} disabled={scanning}>
@@ -122,7 +133,7 @@ export default function ModelsPage() {
               disabled={upload !== null}
             >
               <Icon name="upload" className="h-3.5 w-3.5" />
-              Import .gguf
+              Upload a file
             </button>
             <input
               ref={fileRef}
@@ -144,8 +155,8 @@ export default function ModelsPage() {
       {upload && <UploadProgress upload={upload} onCancel={cancel} />}
 
       <Card
-        title="Model server"
-        subtitle="The llama.cpp process that runs the model"
+        title={modelName && (phase === "ready" || phase === "loading") ? modelName : "No model is running"}
+        subtitle={phase === "ready" ? "This model answers now." : undefined}
         action={
           <div className="flex shrink-0 items-center gap-2">
             <span role="status">
@@ -153,7 +164,7 @@ export default function ModelsPage() {
             </span>
             {(phase === "ready" || phase === "loading") && (
               <button type="button" className={btn.danger} onClick={() => void inference.unload()}>
-                {phase === "loading" ? "Stop loading" : "Unload"}
+                {phase === "loading" ? "Stop loading" : "Stop"}
               </button>
             )}
           </div>
@@ -177,17 +188,16 @@ export default function ModelsPage() {
               <ErrorNote message={`The model could not be loaded: ${status?.lastError}`} />
             )}
             {phase === "off" && (
-              <p className="text-[12.5px] text-muted">Chat works after you load a model from the list below.</p>
+              <p className="text-[12.5px] text-muted">Press Use next to a model below, or add a new one.</p>
             )}
-            <dl className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-              <Metric label="Model" value={modelName ?? "—"} mono />
-              <Metric label="Started" value={relativeTime(status?.startedAt)} />
-              <Metric label="Process ID" value={status?.pid ?? "—"} mono />
-              <Metric label="Port" value={status?.port ?? "—"} mono />
-            </dl>
-            {inference.log.length > 0 && (
+            {(inference.log.length > 0 || status?.pid) && (
               <details open={phase === "failed" || undefined}>
-                <summary className="cursor-pointer text-[12px] text-muted hover:text-fg">Server log</summary>
+                <summary className="cursor-pointer text-[12px] text-muted hover:text-fg">Technical details</summary>
+                <dl className="mt-3 grid grid-cols-3 gap-4">
+                  <Metric label="Started" value={relativeTime(status?.startedAt)} />
+                  <Metric label="Process ID" value={status?.pid ?? "—"} mono />
+                  <Metric label="Context" value={status?.contextSize?.toLocaleString("en") ?? "—"} mono />
+                </dl>
                 <CodeBlock className="mt-2 max-h-52">
                   {inference.log.slice(-40).map((line, index) => (
                     <span key={index} className="block whitespace-pre-wrap [overflow-wrap:anywhere]">
@@ -201,8 +211,16 @@ export default function ModelsPage() {
         )}
       </Card>
 
+      <HubPanel
+        totalMemoryBytes={memory ? memory.totalMemoryMb * MB : null}
+        onInstalled={() => {
+          void registry.refresh();
+          void inference.refresh();
+        }}
+      />
+
       <Card
-        title="Available models"
+        title="Your models"
         subtitle={
           memory
             ? `Smaller models answer faster. ${formatBytes(memory.availableMemoryMb * MB)} of memory is free.`
@@ -219,7 +237,7 @@ export default function ModelsPage() {
         ) : models.length === 0 ? (
           <Empty
             title="No models yet"
-            hint="Import a .gguf file, or copy one into the models folder and press Rescan."
+            hint="Add one from Hugging Face above. A small model is a good start."
           />
         ) : (
           <table className="w-full">
@@ -264,7 +282,7 @@ export default function ModelsPage() {
                       )}
                       {!model.isEnabled && (
                         <p className="mt-1 text-[11.5px] text-muted">
-                          Put the file back into the models folder and press Rescan.
+                          The file is gone from the server. Delete the entry, or put the file back and press Rescan.
                         </p>
                       )}
                     </td>
@@ -280,6 +298,7 @@ export default function ModelsPage() {
                       {model.lastLoadedAt ? relativeTime(model.lastLoadedAt) : "Never"}
                     </td>
                     <td className={`${td} whitespace-nowrap text-right`}>
+                      <span className="inline-flex items-center gap-1.5">
                       {!model.isEnabled ? (
                         <Badge tone="warn">File missing</Badge>
                       ) : current ? (
@@ -288,13 +307,25 @@ export default function ModelsPage() {
                         <button
                           type="button"
                           className={model.id === smallest?.id || !smallest ? btn.primary : btn.ghost}
-                          aria-label={`Load ${model.displayName}`}
+                          aria-label={`Use ${model.displayName}`}
                           onClick={() => (fit?.tooLarge ? setRisky(model) : load(model))}
                           disabled={busy || phase === "unknown"}
                         >
-                          Load
+                          Use
                         </button>
                       )}
+                      {!current && (
+                        <button
+                          type="button"
+                          className={`${btn.subtle} hover:text-danger`}
+                          aria-label={`Delete ${model.displayName}`}
+                          title="Delete"
+                          onClick={() => setRemoving(model)}
+                        >
+                          <Icon name="trash" className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      </span>
                     </td>
                   </tr>
                 );
@@ -306,15 +337,29 @@ export default function ModelsPage() {
 
       {risky && (
         <ConfirmDialog
-          title="Load a model that may not fit?"
-          confirmLabel="Load anyway"
+          title="Use a model that may not fit?"
+          confirmLabel="Use anyway"
           tone="primary"
           onConfirm={() => load(risky)}
           onClose={() => setRisky(null)}
         >
           <p>
             <span className="font-medium text-fg">{risky.displayName}</span> is {formatBytes(risky.sizeBytes)},
-            more than the memory of this computer. Loading can fail or make the computer very slow.
+            more than the memory of this server. Loading can fail or make the server very slow.
+          </p>
+        </ConfirmDialog>
+      )}
+
+      {removing && (
+        <ConfirmDialog
+          title="Delete this model?"
+          confirmLabel="Delete"
+          onConfirm={() => remove(removing)}
+          onClose={() => setRemoving(null)}
+        >
+          <p>
+            <span className="font-medium text-fg">{removing.displayName}</span> ({formatBytes(removing.sizeBytes)}) is
+            removed from the server. Your chats stay. To use it again you have to download it again.
           </p>
         </ConfirmDialog>
       )}
@@ -326,7 +371,7 @@ export default function ModelsPage() {
 function memoryFit(model: Model, memory: Dashboard["system"]): { text: string; tooLarge: boolean } | null {
   const need = model.sizeBytes * 1.1;
   if (need > memory.totalMemoryMb * MB) {
-    return { text: "Too large: more than the memory of this computer", tooLarge: true };
+    return { text: "Too large: more than the memory of this server", tooLarge: true };
   }
   return need > memory.availableMemoryMb * MB
     ? { text: "Large: needs more memory than is free now, so it can be slow", tooLarge: false }

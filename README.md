@@ -12,12 +12,10 @@ and never enter an image.
 # 1. Settings: copy the example, then set POSTGRES_PASSWORD in .env
 Copy-Item .env.example .env
 
-# 2. Put at least one GGUF model in the models folder, for example models/qwen3/ (see "Choosing a model")
-
-# 3. Build and start everything
+# 2. Build and start everything
 docker compose up -d --build
 
-# 4. Open the console
+# 3. Open the console, then add a model on the Models page (see "Choosing a model")
 #    http://localhost:3000
 ```
 
@@ -40,23 +38,30 @@ these sizes are for the Q4_K_M files.
 | [Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B-GGUF) | 2.5 GB | Better answers, slower without a graphics card |
 | [Qwen3-8B](https://huggingface.co/Qwen/Qwen3-8B-GGUF) | 5 GB | Workspace / Code runs, longer reasoning |
 
-Copy the file into `models/`, then press **Rescan** on the Models page, or import it there. Qwen3
-and Gemma 3 get the sampling values that their makers recommend.
+**Add a model by name.** On the Models page, type its name from [Hugging Face](https://huggingface.co/models?library=gguf),
+for example `Qwen/Qwen3.5-4B`, or paste the address of its page. The app shows the versions that exist,
+marks the one that suits the memory of the server, downloads it there and starts it. You can close the
+page meanwhile. A download that breaks off goes on where it stopped, and every file is checked against
+the checksum that Hugging Face publishes. Models that ask for permission on Hugging Face cannot be
+downloaded; choose an open upload of the same model.
+
+You can also upload a `.gguf` file there, or copy one into `models/` and press **Rescan**. Models get the
+sampling values that their makers recommend where these are known.
 
 **Speed.** Measured with Qwen3-0.6B on a laptop with 4 cores (Intel i5-1145G7):
 
 | Where | Reads the prompt | Writes the answer |
 | --- | --- | --- |
-| Docker, 4 threads (default) | 80 to 140 tokens/s | about 48 tokens/s |
+| Docker, 4 threads | 80 to 140 tokens/s | about 48 tokens/s |
 | Docker, 8 threads | about 140 tokens/s | 1.6 tokens/s |
 | Windows without Docker, integrated graphics (Vulkan) | about 880 tokens/s | about 46 tokens/s |
 
-So keep **CPU threads** at the number of physical cores. Short questions start within one or two seconds.
+**CPU threads** is automatic (`0`): one for each real core. Short questions start within one or two seconds.
 If long documents and long chats start too slowly in Docker, which uses the CPU only, run the API outside
 Docker (see "Local development") so that it can use the graphics chip.
 
-**Language.** Settings → *Response language* is **English first**: answers are in English unless the user
-asks for another language. Choose *Match the user* when you load a model that is good at other languages.
+**Language.** Settings → *Language* is **English first**: answers are in English unless the user
+asks for another language. Choose *Same as the question* when you use a model that is good at other languages.
 
 ## Services
 
@@ -81,14 +86,14 @@ load starts it again.
 - **Dashboard** — inference state, model, token totals, host memory, recent requests (polled).
 - **Chat** — streaming Markdown answers, stop and continue, search, per-session history, reasoning
   channel, knowledge toggle. Long conversations are shortened to fit the model instead of failing.
-- **Models** — GGUF registry, rescan, upload/import, load/unload/switch, live server log tail.
+- **Models** — download from Hugging Face by name, upload, switch, delete, live server log tail.
 - **Knowledge** — text/markdown documents, split into parts; the best matches (BM25) go into the prompt.
 - **Workspace / Code** — pick a folder on this PC, then let the local model read, create and edit a
   real project (build mode plans first, then writes file by file). Admin-only, no shell access.
 - **API keys** — create (shown once), revoke, optional per-minute rate limit.
 - **Usage** — per-request tokens, duration, status; clear log.
-- **Settings** — response language, context size, GPU layers, threads, temperature, max tokens, system
-  prompt, thinking mode, password.
+- **Settings** — model, language, length and style of the answers, your instructions, password. Exact
+  numbers (context size, threads, GPU layers, temperature, max tokens) are under *Advanced*.
 - **OpenAI compatibility** — `GET /v1/models`, `POST /v1/chat/completions` (streaming and non-streaming).
 - **Auth** — cookie session for the console, bearer API keys for `/v1`. Ten failed sign-ins in five
   minutes block further tries for a while, and a password change ends all other sessions.
@@ -104,6 +109,8 @@ GET    /api/auth/me
 GET    /api/dashboard
 GET    /api/models              POST /api/models/scan | /api/models/{id}/load | /api/models/unload
 GET    /api/models/status       POST /api/models/import        (multipart, field "file")
+DELETE /api/models/{id}         GET  /api/models/hub?q=        (name, address or search words)
+GET    /api/models/download     POST { "repo", "file", "load" }   DELETE cancels it
 GET    /api/chat/sessions       POST /api/chat/sessions
 GET    /api/chat/sessions/{id}  PATCH, DELETE
 GET    /api/chat/search?q=
@@ -135,7 +142,7 @@ data: {"type":"done","payload":{"messageId":"...","promptTokens":37,"completionT
 data: {"type":"error","text":"..."}
 ```
 
-`finishReason` is `length` when the answer reached **Max tokens**. `trimmed` is `true` when older messages
+`finishReason` is `length` when the answer reached the longest length set in Settings. `trimmed` is `true` when older messages
 were left out because the conversation no longer fits the context.
 
 OpenAI-compatible (bearer API key, or an admin cookie):
@@ -227,6 +234,35 @@ dotnet test tests/RudraAI.Api.Tests
 cd src/web; npx tsc --noEmit; npx eslint src; npm run build
 ```
 
+## On a server
+
+The app needs no graphics card. For a public address, put a reverse proxy with a certificate in front and
+set these in `.env` before the first start:
+
+```ini
+FRONTEND_PORT=127.0.0.1:3000          # only the proxy can reach it
+Auth__SecureCookie=true               # needs https, and Admin__InitialPassword on the first start
+Admin__InitialPassword=…              # at least 8 characters, so admin / admin never exists
+Proxy__TrustForwardedHeaders=true     # the proxy must set X-Forwarded-For itself
+```
+
+The proxy must pass streams on at once and allow large uploads and long answers. For nginx:
+
+```nginx
+client_max_body_size 8g;
+location / {
+    proxy_pass http://127.0.0.1:3000;
+    proxy_http_version 1.1;
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_read_timeout 900s;
+    proxy_send_timeout 900s;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
 ## Configuration
 
 Without Docker, set these as environment variables or in `.env`. In Docker, `.env` sets the values that
@@ -239,8 +275,9 @@ Without Docker, set these as environment variables or in `.env`. In Docker, `.en
 | `Inference__Port` | `8081` | Loopback port used by llama-server |
 | `Inference__StartupTimeoutSeconds` | `180` | How long to wait for the model to load |
 | `Inference__AutoLoad` | `true` | Load the last-used model on startup |
-| `Inference__Parallel` | `1` | Answers written at the same time. They share the context, so `2` halves it for each |
+| `Inference__Parallel` | `1` | Answers written at the same time. `2` keeps a short question from waiting for a long one, but needs more memory |
 | `Inference__CacheRamMb` | `512` | Memory for remembered prompts, which makes the next answer start faster; `0` turns it off |
+| `BACKEND_CPUS`, `BACKEND_MEMORY`, `BACKEND_CPU_SHARES` (`.env`) | no limit | Limits for the model on a server that also runs other programs, for example `6`, `8g` and `256` |
 | `FRONTEND_PORT` | `3000` | Port of the console. `127.0.0.1:3000` accepts this computer only |
 | `Admin__InitialPassword` | empty | Password of `admin`, read only when the database is empty |
 | `Auth__SecureCookie` | `false` | `true` behind HTTPS |
@@ -266,8 +303,7 @@ layers and threads only take effect on the next model load.
 - **Workspace runs are model-bound.** They need an 8192-token context and are only as good as
   the loaded model; a full build runs at the model's token rate (~6 tok/s for Qwen3-8B on a laptop CPU).
 - Token counts for streamed answers come from llama.cpp's `usage` chunk; when absent they are estimated.
-- HTTP only. Put a TLS-terminating reverse proxy in front, then set `Auth__SecureCookie=true`. With it
-  on, the first start also needs `Admin__InitialPassword`, so `admin` / `admin` never exists on a server.
+- HTTP only. Put a TLS-terminating reverse proxy in front (see "On a server").
 - Settings saved by an older version are kept. If **Context size** still says 2048, raise it to 8192 for
   long conversations, Chithii (or any app that sends long instructions) and the Workspace.
 - Default credentials are `admin` / `admin` until changed — do not expose the console

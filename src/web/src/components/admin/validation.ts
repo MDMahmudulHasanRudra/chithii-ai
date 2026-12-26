@@ -54,7 +54,7 @@ export function readForm(form: SettingsForm): { settings: AppSettings | null; er
 
   note("contextSize", wholeError(form.contextSize, 256, 131072));
   note("gpuLayers", wholeError(form.gpuLayers, 0, 999));
-  note("threads", wholeError(form.threads, 1, 256));
+  note("threads", wholeError(form.threads, 0, 256));
 
   const temperature = form.temperature.trim() === "" ? NaN : Number(form.temperature);
   if (!(temperature >= 0 && temperature <= 2)) note("temperature", "Enter a number from 0 to 2.");

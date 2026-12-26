@@ -10,6 +10,34 @@ export type Model = {
   lastLoadedAt: string | null;
 };
 
+/** One version of a model on Hugging Face that can be downloaded. */
+export type HubFile = {
+  file: string;
+  name: string;
+  quantization: string | null;
+  sizeBytes: number;
+  /** The one that was asked for, or the best choice for this server. */
+  recommended: boolean;
+  installed: boolean;
+};
+
+export type HubRepo = { id: string; downloads: number; needsPermission: boolean };
+
+/** Files of one repository, or the repositories to choose from. */
+export type HubReply = { repo: string | null; files: HubFile[]; repos: HubRepo[] };
+
+export type ModelDownload = {
+  repo: string;
+  file: string;
+  state: "downloading" | "checking" | "loading" | "done" | "failed" | "cancelled";
+  receivedBytes: number;
+  totalBytes: number;
+  bytesPerSecond: number | null;
+  error: string | null;
+  modelId: string | null;
+  active: boolean;
+};
+
 export type InferenceStatus = {
   running: boolean;
   modelSlug: string | null;
@@ -72,6 +100,7 @@ export type UsageLog = {
 export type AppSettings = {
   contextSize: number;
   gpuLayers: number;
+  /** 0 means automatic. */
   threads: number;
   temperature: number;
   maxTokens: number;

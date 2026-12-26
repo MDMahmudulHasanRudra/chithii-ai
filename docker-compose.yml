@@ -29,6 +29,10 @@ services:
     restart: unless-stopped
     # Time to stop open streams and unload the model before Docker kills the container.
     stop_grace_period: 30s
+    # On a server with other programs, set these in .env so a busy model cannot slow them down. 0 is no limit.
+    cpus: ${BACKEND_CPUS:-0}
+    mem_limit: ${BACKEND_MEMORY:-0}
+    cpu_shares: ${BACKEND_CPU_SHARES:-1024}
     # Runs as root on purpose: /models and /workspace are folders of the host, and on Linux another
     # user often cannot write to them. It keeps only the rights needed to use files of any owner.
     cap_drop:
