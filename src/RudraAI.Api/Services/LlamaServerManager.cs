@@ -43,7 +43,7 @@ public sealed record AppSettings(
 }
 
 /// <summary>Settings persisted as rows in SystemSettings so the admin UI can change them at runtime.</summary>
-public sealed class SettingsService(RudraDbContext db)
+public sealed class SettingsService(RudraDbContext db, IOptions<InferenceOptions> options)
 {
     private static readonly ConcurrentDictionary<string, string> Keys = new()
     {
@@ -72,7 +72,7 @@ public sealed class SettingsService(RudraDbContext db)
             rows.TryGetValue(key, out var raw) && bool.TryParse(raw, out var v) ? v : fallback;
 
         return new AppSettings(
-            ContextSize: Int("contextSize", d.ContextSize),
+            ContextSize: Int("contextSize", options.Value.DefaultContextSize),
             GpuLayers: Int("gpuLayers", d.GpuLayers),
             Threads: Int("threads", d.Threads),
             Temperature: Double("temperature", d.Temperature),

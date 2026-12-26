@@ -10,6 +10,9 @@ public sealed class InferenceOptions
     public int StartupTimeoutSeconds { get; set; } = 180;
     public bool AutoLoad { get; set; } = true;
 
+    /// <summary>Context size until somebody saves another one on the Settings page.</summary>
+    public int DefaultContextSize { get; set; } = 8192;
+
     /// <summary>Requests answered at the same time. Each one gets the full context size, so 2 needs more memory.</summary>
     public int Parallel { get; set; } = 1;
 

@@ -52,6 +52,7 @@ services:
       Inference__ModelsDirectory: /models
       Inference__Port: 8081
       Inference__AutoLoad: "true"
+      Inference__DefaultContextSize: ${Inference__DefaultContextSize:-8192}
       Inference__Parallel: ${Inference__Parallel:-1}
       Inference__CacheRamMb: ${Inference__CacheRamMb:-512}
       Workspace__Root: /workspace

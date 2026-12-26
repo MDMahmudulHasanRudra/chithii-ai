@@ -9,7 +9,7 @@ import { errorText, useRemote } from "@/components/admin/remote";
 import { Badge, Card, Icon, Spinner, btn } from "@/components/ui";
 
 /** Small models that run well without a graphics card. */
-const suggestions = ["unsloth/Qwen3.5-2B-GGUF", "unsloth/Qwen3.5-4B-GGUF", "unsloth/gemma-4-E2B-it-GGUF"];
+const suggestions = ["google/gemma-4-E2B-it-qat-q4_0-gguf", "unsloth/Qwen3.5-2B-GGUF", "unsloth/Qwen3-0.6B-GGUF"];
 
 const FILES_SHOWN = 4;
 
@@ -245,7 +245,7 @@ function pick(files: HubFile[]): HubFile[] {
 }
 
 function shortName(repo: string): string {
-  return repo.split("/")[1].replace(/-GGUF$/i, "");
+  return repo.split("/")[1].replace(/(-qat-q4_0)?-GGUF$/i, "");
 }
 
 function FileRow({
