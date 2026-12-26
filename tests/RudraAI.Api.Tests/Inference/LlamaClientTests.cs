@@ -146,6 +146,17 @@ public class LlamaClientTests
         Assert.Equal("json_object", full["response_format"]!["type"]!.GetValue<string>());
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Payload_leaves_no_room_for_thoughts_when_thinking_is_off(bool thinking)
+    {
+        var payload = LlamaClient.BuildPayload(new CompletionRequest { Model = "m", Messages = Request.Messages, EnableThinking = thinking }, stream: false);
+
+        Assert.Equal(thinking ? null : "0", payload["thinking_budget_tokens"]?.ToJsonString());
+        Assert.Equal(thinking ? null : """{"enable_thinking":false}""", payload["chat_template_kwargs"]?.ToJsonString());
+    }
+
     [Fact]
     public async Task A_whole_answer_keeps_its_tool_calls()
     {

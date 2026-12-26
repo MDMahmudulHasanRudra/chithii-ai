@@ -352,7 +352,12 @@ public sealed class LlamaClient(HttpClient http)
             payload["response_format"] = JsonObject.Create(format);
 
         if (!request.EnableThinking)
+        {
             payload["chat_template_kwargs"] = new JsonObject { ["enable_thinking"] = false };
+            // A fixed answer format still leaves room for thoughts before the answer. Gemma then writes
+            // its thoughts until max_tokens and never gets to the answer, unless they are cut off here.
+            payload["thinking_budget_tokens"] = 0;
+        }
 
         if (stream)
             payload["stream_options"] = new JsonObject { ["include_usage"] = true };
