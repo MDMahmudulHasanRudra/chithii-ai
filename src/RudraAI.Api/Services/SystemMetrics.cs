@@ -99,6 +99,44 @@ public static class SystemMetricsReader
             CultureInfo.InvariantCulture, out var value) ? value : null;
 }
 
+public static class ProcessorInfo
+{
+    /// <summary>
+    /// One thread for each real core this process may use. Counting the second thread of a core as
+    /// well makes answers many times slower.
+    /// </summary>
+    public static int BestThreads()
+    {
+        string? cpuInfo = null;
+        try
+        {
+            if (OperatingSystem.IsLinux())
+                cpuInfo = File.ReadAllText("/proc/cpuinfo");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Assume two threads for each core, as below.
+        }
+
+        return BestThreads(Environment.ProcessorCount, cpuInfo);
+    }
+
+    /// <param name="usable">Logical processors of this process, after any limit of the container.</param>
+    internal static int BestThreads(int usable, string? cpuInfo)
+    {
+        var threads = Value(cpuInfo, "siblings");
+        var cores = Value(cpuInfo, "cpu cores");
+        var threadsPerCore = threads > 0 && cores > 0 ? Math.Max(1, threads / cores) : 2;
+        return Math.Max(1, usable / threadsPerCore);
+    }
+
+    private static int Value(string? cpuInfo, string name)
+    {
+        var line = cpuInfo?.Split('\n').FirstOrDefault(l => l.StartsWith(name, StringComparison.Ordinal));
+        return int.TryParse(line?.Split(':')[^1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) ? value : 0;
+    }
+}
+
 public sealed class UsageLogger(RudraDbContext db)
 {
     public async Task RecordAsync(

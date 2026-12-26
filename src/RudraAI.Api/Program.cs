@@ -62,6 +62,15 @@ builder.Services.AddHttpClient("llama", (sp, client) =>
 builder.Services.AddSingleton<LlamaClient>(sp =>
     new LlamaClient(sp.GetRequiredService<IHttpClientFactory>().CreateClient("llama")));
 builder.Services.AddSingleton<LlamaServerManager>();
+
+// Model downloads take minutes, so the reader sets its own time limits.
+builder.Services.AddHttpClient(HuggingFaceHub.ClientName, client =>
+{
+    client.BaseAddress = new Uri("https://huggingface.co/");
+    client.Timeout = Timeout.InfiniteTimeSpan;
+}).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(15) });
+builder.Services.AddSingleton<HuggingFaceHub>();
+builder.Services.AddSingleton<ModelDownloader>();
 builder.Services.AddScoped<ModelRegistryService>();
 builder.Services.AddScoped<SettingsService>();
 builder.Services.AddScoped<KnowledgeService>();

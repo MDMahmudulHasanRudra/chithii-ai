@@ -26,7 +26,7 @@ public class ValidationTests
 
     public static TheoryData<UpdateSettingsRequest, string> Invalid => new()
     {
-        { Valid with { Threads = 0 }, "Threads" },
+        { Valid with { Threads = -1 }, "Threads" },
         { Valid with { Threads = 257 }, "Threads" },
         { Valid with { GpuLayers = -5 }, "GPU layers" },
         { Valid with { GpuLayers = 1000 }, "GPU layers" },

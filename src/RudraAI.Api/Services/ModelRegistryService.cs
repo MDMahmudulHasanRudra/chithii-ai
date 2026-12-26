@@ -31,7 +31,13 @@ public sealed partial class ModelRegistryService(RudraDbContext db, IOptions<Inf
         var target = await SaveUploadAsync(stream, _options.ModelsDirectory, fileName, ct);
 
         // The file is in place now, so register it even if the browser has gone away.
-        var file = ReadModelFile(target) ?? throw new InvalidOperationException("The imported file could not be read.");
+        return await RegisterAsync(target);
+    }
+
+    /// <summary>Adds a file that is already in the models folder to the list.</summary>
+    public async Task<ModelRecord> RegisterAsync(string path)
+    {
+        var file = ReadModelFile(path) ?? throw new InvalidOperationException("The new model file could not be read.");
         var records = await db.Models.ToListAsync(CancellationToken.None);
         var record = Register(records, file);
         if (db.Entry(record).State == EntityState.Detached)
@@ -39,6 +45,67 @@ public sealed partial class ModelRegistryService(RudraDbContext db, IOptions<Inf
 
         await db.SaveChangesAsync(CancellationToken.None);
         return record;
+    }
+
+    /// <summary>Removes a model from the list and its files from the disk.</summary>
+    public async Task DeleteAsync(ModelRecord model)
+    {
+        DeleteFiles(_options.ModelsDirectory, model.FilePath);
+        db.Models.Remove(model);
+        await db.SaveChangesAsync(CancellationToken.None);
+    }
+
+    /// <summary>Deletes all parts of a model, and the folders this leaves empty. Never touches anything outside the models folder.</summary>
+    internal static void DeleteFiles(string modelsDirectory, string path)
+    {
+        var root = Path.GetFullPath(modelsDirectory);
+        var file = Path.GetFullPath(path);
+        bool Inside(string candidate) => candidate.StartsWith(root + Path.DirectorySeparatorChar, PathComparison);
+
+        if (!File.Exists(file))
+            return;
+        if (!Inside(file))
+            throw new InvalidOperationException("This file is outside the models folder, so it was not deleted.");
+
+        try
+        {
+            var stem = SplitStem(file);
+            var parts = stem is null
+                ? [file]
+                : Directory.GetFiles(Path.GetDirectoryName(file)!, "*.gguf").Where(p => string.Equals(SplitStem(p), stem, PathComparison)).ToArray();
+            foreach (var part in parts)
+                File.Delete(part);
+
+            for (var folder = Path.GetDirectoryName(file)!; Inside(folder) && !Directory.EnumerateFileSystemEntries(folder).Any(); folder = Path.GetDirectoryName(folder)!)
+                Directory.Delete(folder);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new InvalidOperationException("The model file could not be deleted. It may still be in use.", ex);
+        }
+    }
+
+    /// <summary>The name all parts of a split model share, or null for a model in one file.</summary>
+    internal static string? SplitStem(string path)
+    {
+        var match = SplitPartPattern().Match(path);
+        return match.Success ? $"{match.Groups["stem"].Value}-of-{match.Groups["total"].Value}" : null;
+    }
+
+    /// <summary>True for a model in one file, and for a split model with every part present.</summary>
+    internal static bool HasAllParts(IReadOnlyCollection<HubPart> parts)
+    {
+        var match = SplitPartPattern().Match(parts.First().Path);
+        return !match.Success || parts.Count == int.Parse(match.Groups["total"].Value);
+    }
+
+    /// <summary>Files that belong to a model but cannot answer on their own: image readers and speed-up helpers.</summary>
+    internal static bool IsAddOn(string path)
+    {
+        var name = FileNameOf(path);
+        return name.Contains("mmproj", StringComparison.OrdinalIgnoreCase)
+               || name.StartsWith("mtp-", StringComparison.OrdinalIgnoreCase)
+               || name.Contains("imatrix", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -100,12 +167,12 @@ public sealed partial class ModelRegistryService(RudraDbContext db, IOptions<Inf
     }
 
     /// <summary>
-    /// Returns null for anything that cannot be loaded on its own: missing or broken files, vision
-    /// add-ons (mmproj), the later parts of a split model, and split models with parts missing.
+    /// Returns null for anything that cannot be loaded on its own: missing or broken files,
+    /// add-ons (mmproj, mtp), the later parts of a split model, and split models with parts missing.
     /// </summary>
     internal static ModelFile? ReadModelFile(string path)
     {
-        if (!File.Exists(path) || IsVisionAddOn(FileNameOf(path)))
+        if (!File.Exists(path) || IsAddOn(path))
             return null;
 
         var size = new FileInfo(path).Length;
@@ -138,7 +205,7 @@ public sealed partial class ModelRegistryService(RudraDbContext db, IOptions<Inf
         if (!name.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
             throw new InvalidOperationException("Only .gguf files can be imported.");
 
-        if (IsVisionAddOn(name) || SplitPartPattern().IsMatch(name))
+        if (IsAddOn(name) || SplitPartPattern().IsMatch(name))
             throw new InvalidOperationException("This file is only one part of a model. Copy all its files into the models folder and rescan.");
 
         var target = Path.Combine(directory, name);
@@ -209,9 +276,7 @@ public sealed partial class ModelRegistryService(RudraDbContext db, IOptions<Inf
     // Splits on both separators: the same database is used from Windows and from the Linux container.
     private static string FileNameOf(string path) => path.Split('/', '\\')[^1];
 
-    private static bool IsVisionAddOn(string fileName) => fileName.Contains("mmproj", StringComparison.OrdinalIgnoreCase);
-
-    private static string? ParseQuantization(string fileName)
+    internal static string? ParseQuantization(string fileName)
     {
         var match = QuantizationPattern().Match(fileName);
         return match.Success ? match.Value.ToUpperInvariant() : null;

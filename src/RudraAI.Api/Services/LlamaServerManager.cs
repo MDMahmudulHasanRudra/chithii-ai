@@ -12,6 +12,8 @@ using RudraAI.Api.Options;
 
 namespace RudraAI.Api.Services;
 
+/// <param name="ContextSize">Tokens one answer can use: the instructions, the conversation and the answer itself.</param>
+/// <param name="Threads">0 chooses the number that is fastest on this processor.</param>
 public sealed record AppSettings(
     int ContextSize,
     int GpuLayers,
@@ -31,7 +33,7 @@ public sealed record AppSettings(
     public static AppSettings Default => new(
         ContextSize: 8192,
         GpuLayers: 99,
-        Threads: 4,
+        Threads: 0,
         Temperature: 0.7,
         MaxTokens: 1024,
         EnableThinking: false,
@@ -300,9 +302,10 @@ public sealed class LlamaServerManager(
             "--model", model.FilePath,
             "--host", options.Host,
             "--port", Number(options.Port),
-            "--ctx-size", Number(settings.ContextSize),
+            // llama-server divides this among the answers it writes at the same time.
+            "--ctx-size", Number(settings.ContextSize * Math.Max(1, options.Parallel)),
             "--n-gpu-layers", Number(settings.GpuLayers),
-            "--threads", Number(settings.Threads),
+            "--threads", Number(settings.Threads > 0 ? settings.Threads : ProcessorInfo.BestThreads()),
             "--parallel", Number(options.Parallel),
             "--cache-ram", Number(options.CacheRamMb),
             // Sliding-window models (Gemma 3) save a copy of their window on every turn, outside the
@@ -387,7 +390,7 @@ public sealed class LlamaServerManager(
         {
             _process = process;
             _status = new InferenceStatus(true, model.Slug, model.Id, _options.Port, process.Id, DateTimeOffset.UtcNow,
-                ContextSize: settings.ContextSize / Math.Max(1, _options.Parallel));
+                ContextSize: settings.ContextSize);
         }
 
         process.OutputDataReceived += (_, e) => { if (e.Data is not null) AppendLog(e.Data); };

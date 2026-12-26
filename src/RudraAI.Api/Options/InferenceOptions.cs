@@ -10,7 +10,7 @@ public sealed class InferenceOptions
     public int StartupTimeoutSeconds { get; set; } = 180;
     public bool AutoLoad { get; set; } = true;
 
-    /// <summary>Requests answered at the same time. They share the context size, so 2 halves it for each.</summary>
+    /// <summary>Requests answered at the same time. Each one gets the full context size, so 2 needs more memory.</summary>
     public int Parallel { get; set; } = 1;
 
     /// <summary>Main memory for remembered prompts, in MiB. llama-server's own default is 8192; 0 turns it off.</summary>
