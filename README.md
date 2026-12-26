@@ -276,7 +276,7 @@ Without Docker, set these as environment variables or in `.env`. In Docker, `.en
 | `Inference__StartupTimeoutSeconds` | `180` | How long to wait for the model to load |
 | `Inference__AutoLoad` | `true` | Load the last-used model on startup |
 | `Inference__DefaultContextSize` | `8192` | Context size until another one is saved in Settings. Use `16384` or more for apps that send long texts |
-| `Inference__Parallel` | `1` | Answers written at the same time. `2` keeps a short question from waiting for a long one, but needs more memory |
+| `Inference__Parallel` | `1` | Answers written at the same time. `2` keeps a short question from waiting for a long one, but needs more memory and, without a graphics card, can read text three times slower (Gemma 4) |
 | `Inference__CacheRamMb` | `512` | Memory for remembered prompts, which makes the next answer start faster; `0` turns it off |
 | `BACKEND_CPUS`, `BACKEND_MEMORY`, `BACKEND_CPU_SHARES` (`.env`) | no limit | Limits for the model on a server that also runs other programs, for example `6`, `8g` and `256` |
 | `FRONTEND_PORT` | `3000` | Port of the console. `127.0.0.1:3000` accepts this computer only |
