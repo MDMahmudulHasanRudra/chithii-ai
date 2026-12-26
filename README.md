@@ -155,7 +155,9 @@ Invoke-RestMethod http://localhost:5080/v1/chat/completions -Method Post `
 ```
 
 Supported: `messages` (text, also as content parts), `stream`, `stream_options.include_usage`,
-`temperature`, `top_p`, `max_tokens` / `max_completion_tokens` and `stop`. No tools, no vision, no logprobs.
+`temperature`, `top_p`, `max_tokens` / `max_completion_tokens`, `stop`, `tools` with `tool_choice` and
+`parallel_tool_calls`, and `response_format` (`json_object` or `json_schema`). No vision, no logprobs.
+How well tools work depends on the loaded model: it needs a chat template that knows them.
 A prompt that is too long gets `400` with code `context_length_exceeded`; a key over its limit gets `429`.
 
 ## Workspace (code agent)

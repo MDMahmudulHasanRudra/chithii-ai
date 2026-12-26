@@ -18,6 +18,14 @@ public sealed class OpenAiMessage
 
     /// <summary>A string, or an array of parts such as {"type":"text","text":"..."}.</summary>
     public JsonElement Content { get; set; }
+
+    /// <summary>On an assistant message: the tools it asked for.</summary>
+    [JsonPropertyName("tool_calls")]
+    public JsonElement ToolCalls { get; set; }
+
+    /// <summary>On a tool message: the call it answers.</summary>
+    [JsonPropertyName("tool_call_id")]
+    public string? ToolCallId { get; set; }
 }
 
 public sealed class OpenAiStreamOptions
@@ -58,7 +66,24 @@ public sealed class OpenAiChatRequest
 
     [JsonPropertyName("chat_template_kwargs")]
     public ChatTemplateKwargs? ChatTemplateKwargs { get; set; }
+
+    /// <summary>An array of {"type":"function","function":{"name":"...","parameters":{...}}}.</summary>
+    public JsonElement Tools { get; set; }
+
+    /// <summary>"auto", "none", "required", or {"type":"function","function":{"name":"..."}}.</summary>
+    [JsonPropertyName("tool_choice")]
+    public JsonElement ToolChoice { get; set; }
+
+    [JsonPropertyName("parallel_tool_calls")]
+    public bool? ParallelToolCalls { get; set; }
+
+    /// <summary>{"type":"text"}, {"type":"json_object"} or {"type":"json_schema","json_schema":{"schema":{...}}}.</summary>
+    [JsonPropertyName("response_format")]
+    public JsonElement ResponseFormat { get; set; }
 }
+
+/// <summary>The tools of a request, ready for llama-server.</summary>
+internal sealed record OfferedTools(JsonElement? Tools, string? Choice);
 
 /// <summary>OpenAI-compatible surface. Compatible with the subset we implement, not the whole spec.</summary>
 [ApiController]
@@ -101,6 +126,8 @@ public class OpenAiCompatController(
     {
         if (!TryReadTurns(request.Messages, out var turns, out var problem)
             || !TryReadStop(request.Stop, out var stop, out problem)
+            || !TryReadTools(request.Tools, request.ToolChoice, out var offered, out problem)
+            || !TryReadFormat(request.ResponseFormat, out var format, out problem)
             || !AreNumbersValid(request, out problem))
             return BadRequest(Error(problem, "invalid_request_error"));
 
@@ -136,6 +163,10 @@ public class OpenAiCompatController(
             TopK = sampling?.TopK,
             MinP = sampling?.MinP,
             Stop = stop,
+            Tools = offered.Tools,
+            ToolChoice = offered.Choice,
+            ParallelToolCalls = request.ParallelToolCalls,
+            ResponseFormat = format,
             EnableThinking = thinking
         };
 
@@ -161,6 +192,16 @@ public class OpenAiCompatController(
 
         await RecordAsync(200, result.PromptTokens, result.CompletionTokens, stopwatch, apiKeyId);
 
+        var message = new Dictionary<string, object?>
+        {
+            ["role"] = "assistant",
+            ["content"] = result.Content,
+            ["reasoning_content"] = result.Reasoning
+        };
+        // Left out when there are none: some clients take any "tool_calls" as a wish to call one.
+        if (result.ToolCalls is { } calls)
+            message["tool_calls"] = calls;
+
         return Ok(new
         {
             id = NewCompletionId(),
@@ -172,12 +213,7 @@ public class OpenAiCompatController(
                 new
                 {
                     index = 0,
-                    message = new
-                    {
-                        role = "assistant",
-                        content = result.Content,
-                        reasoning_content = result.Reasoning
-                    },
+                    message,
                     finish_reason = result.FinishReason
                 }
             },
@@ -280,6 +316,12 @@ public class OpenAiCompatController(
                     await WriteChunkAsync(new { content = chunk.Text }, null);
                 }
 
+                if (chunk.ToolCalls is { } calls)
+                {
+                    text.Append(calls.GetRawText());
+                    await WriteChunkAsync(new { tool_calls = calls }, null);
+                }
+
                 promptTokens = chunk.PromptTokens ?? promptTokens;
                 completionTokens = chunk.CompletionTokens ?? completionTokens;
                 finishReason = chunk.FinishReason ?? finishReason;
@@ -344,6 +386,8 @@ public class OpenAiCompatController(
         LlamaException when ChatPromptBuilder.IsContextOverflow(exception) => (400, Error(
             "The messages are too long for the context size of the loaded model. Shorten them, or raise the context size.",
             "invalid_request_error", "context_length_exceeded", "messages")),
+        // The request itself does not work for this model, for example a schema it cannot follow.
+        LlamaException { StatusCode: 400 } => (400, Error(exception.Message, "invalid_request_error")),
         LlamaException => (502, Error(exception.Message, "upstream_error")),
         _ => (502, Error("The inference server did not give a complete answer. Try again.", "upstream_error"))
     };
@@ -412,8 +456,22 @@ public class OpenAiCompatController(
                 return false;
             }
 
-            if (!string.IsNullOrWhiteSpace(content))
-                turns.Add(new ChatTurn(role, content));
+            JsonElement? toolCalls = null;
+            if (role == "assistant" && messages[i].ToolCalls is { ValueKind: not (JsonValueKind.Undefined or JsonValueKind.Null) } calls)
+            {
+                if (calls.ValueKind != JsonValueKind.Array || !calls.EnumerateArray().All(IsFunction))
+                {
+                    problem = $"messages[{i}].tool_calls must be an array of {{\"id\":\"...\",\"type\":\"function\",\"function\":{{\"name\":\"...\",\"arguments\":\"...\"}}}}.";
+                    return false;
+                }
+
+                if (calls.GetArrayLength() > 0)
+                    toolCalls = calls;
+            }
+
+            // A call often comes without text, and a tool may find nothing. Leaving either out would break the pair.
+            if (toolCalls is not null || role == "tool" || !string.IsNullOrWhiteSpace(content))
+                turns.Add(new ChatTurn(role, content, toolCalls, role == "tool" ? messages[i].ToolCallId : null));
         }
 
         if (turns.Count > 0)
@@ -495,6 +553,88 @@ public class OpenAiCompatController(
             values = list;
         return true;
     }
+
+    internal static bool TryReadTools(
+        JsonElement tools,
+        JsonElement choice,
+        out OfferedTools offered,
+        [NotNullWhen(false)] out string? problem)
+    {
+        offered = new OfferedTools(null, null);
+        problem = null;
+
+        if (tools.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
+            return true;
+
+        if (tools.ValueKind != JsonValueKind.Array || !tools.EnumerateArray().All(IsFunction))
+        {
+            problem = "tools must be an array of {\"type\":\"function\",\"function\":{\"name\":\"...\",\"parameters\":{...}}}.";
+            return false;
+        }
+
+        if (tools.GetArrayLength() == 0)
+            return true;
+
+        switch (choice.ValueKind)
+        {
+            case JsonValueKind.Undefined or JsonValueKind.Null:
+                offered = new OfferedTools(tools, null);
+                return true;
+
+            case JsonValueKind.String when choice.GetString() is "auto" or "none" or "required":
+                offered = new OfferedTools(tools, choice.GetString());
+                return true;
+
+            // llama-server knows only the words, so a named tool becomes the only one there is.
+            case JsonValueKind.Object when IsFunction(choice):
+                var name = NameOf(choice);
+                var named = tools.EnumerateArray().Where(t => NameOf(t) == name).ToArray();
+                if (named.Length > 0)
+                {
+                    offered = new OfferedTools(JsonSerializer.SerializeToElement(named), "required");
+                    return true;
+                }
+
+                problem = "tool_choice names a tool that is not in tools.";
+                return false;
+
+            default:
+                problem = "tool_choice must be \"auto\", \"none\", \"required\" or {\"type\":\"function\",\"function\":{\"name\":\"...\"}}.";
+                return false;
+        }
+    }
+
+    internal static bool TryReadFormat(JsonElement format, out JsonElement? value, [NotNullWhen(false)] out string? problem)
+    {
+        value = null;
+        problem = null;
+
+        if (format.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
+            return true;
+
+        var type = format.ValueKind == JsonValueKind.Object && format.TryGetProperty("type", out var name) && name.ValueKind == JsonValueKind.String
+            ? name.GetString()
+            : null;
+        if (type is not ("text" or "json_object" or "json_schema"))
+        {
+            problem = "response_format.type must be \"text\", \"json_object\" or \"json_schema\".";
+            return false;
+        }
+
+        if (type != "text")
+            value = format;
+        return true;
+    }
+
+    private static bool IsFunction(JsonElement item) => !string.IsNullOrWhiteSpace(NameOf(item));
+
+    private static string? NameOf(JsonElement item) =>
+        item.ValueKind == JsonValueKind.Object
+        && item.TryGetProperty("function", out var function) && function.ValueKind == JsonValueKind.Object
+        && function.TryGetProperty("name", out var name) && name.ValueKind == JsonValueKind.String
+        && TryReadString(name, out var text, out _)
+            ? text
+            : null;
 
     private static bool TryReadString(JsonElement element, out string text, [NotNullWhen(false)] out string? problem)
     {

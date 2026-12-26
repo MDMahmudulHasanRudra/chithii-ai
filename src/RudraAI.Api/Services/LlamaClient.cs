@@ -7,7 +7,9 @@ using System.Text.RegularExpressions;
 
 namespace RudraAI.Api.Services;
 
-public sealed record ChatTurn(string Role, string Content);
+/// <param name="ToolCalls">The calls an assistant asked for, in OpenAI's format.</param>
+/// <param name="ToolCallId">On a tool's result: the call it answers.</param>
+public sealed record ChatTurn(string Role, string Content, JsonElement? ToolCalls = null, string? ToolCallId = null);
 
 public sealed class CompletionRequest
 {
@@ -25,6 +27,12 @@ public sealed class CompletionRequest
     public double? FrequencyPenalty { get; init; }
     public double? RepeatPenalty { get; init; }
     public IReadOnlyList<string>? Stop { get; init; }
+
+    // Passed on as the client sent them; llama-server knows OpenAI's format.
+    public JsonElement? Tools { get; init; }
+    public string? ToolChoice { get; init; }
+    public bool? ParallelToolCalls { get; init; }
+    public JsonElement? ResponseFormat { get; init; }
 }
 
 public sealed record SamplingProfile(double Temperature, double TopP, int TopK, double MinP);
@@ -71,7 +79,8 @@ public sealed record CompletionResult(
     int PromptTokens,
     int CompletionTokens,
     string FinishReason = "stop",
-    InferenceTimings? Timings = null);
+    InferenceTimings? Timings = null,
+    JsonElement? ToolCalls = null);
 
 public sealed record StreamDelta(
     string? Text,
@@ -79,7 +88,8 @@ public sealed record StreamDelta(
     int? PromptTokens = null,
     int? CompletionTokens = null,
     string? FinishReason = null,
-    InferenceTimings? Timings = null);
+    InferenceTimings? Timings = null,
+    JsonElement? ToolCalls = null);
 
 /// <summary>HTTP client for the local llama.cpp server (OpenAI-compatible surface).</summary>
 public sealed class LlamaClient(HttpClient http)
@@ -141,7 +151,8 @@ public sealed class LlamaClient(HttpClient http)
             promptTokens ?? 0,
             completionTokens ?? 0,
             StringOf(choice, "finish_reason") ?? "stop",
-            timings);
+            timings,
+            ToolCallsOf(message));
     }
 
     /// <summary>Streams deltas from llama-server, exposing text and reasoning separately.</summary>
@@ -229,6 +240,7 @@ public sealed class LlamaClient(HttpClient http)
                 throw new LlamaException((int)(NumberOf(error, "code") ?? 500), data);
 
             string? text = null, reasoning = null, finish = null;
+            JsonElement? toolCalls = null;
             if (root.TryGetProperty("choices", out var choices) && choices.ValueKind == JsonValueKind.Array && choices.GetArrayLength() > 0)
             {
                 finish = StringOf(choices[0], "finish_reason");
@@ -236,13 +248,14 @@ public sealed class LlamaClient(HttpClient http)
                 {
                     text = StringOf(delta, "content");
                     reasoning = StringOf(delta, "reasoning_content");
+                    toolCalls = ToolCallsOf(delta);
                 }
             }
 
             var (promptTokens, completionTokens, timings) = ReadCounts(root);
-            return text is null && reasoning is null && finish is null && promptTokens is null && completionTokens is null
+            return text is null && reasoning is null && toolCalls is null && finish is null && promptTokens is null && completionTokens is null
                 ? null
-                : new StreamDelta(text, reasoning, promptTokens, completionTokens, finish, timings);
+                : new StreamDelta(text, reasoning, promptTokens, completionTokens, finish, timings, toolCalls);
         }
     }
 
@@ -269,6 +282,13 @@ public sealed class LlamaClient(HttpClient http)
             timings);
     }
 
+    /// <summary>A copy, because the document it was read from is gone by the time it is used.</summary>
+    private static JsonElement? ToolCallsOf(JsonElement message) =>
+        message.ValueKind == JsonValueKind.Object && message.TryGetProperty("tool_calls", out var calls)
+        && calls.ValueKind == JsonValueKind.Array && calls.GetArrayLength() > 0
+            ? calls.Clone()
+            : null;
+
     private static string? StringOf(JsonElement element, string name) =>
         element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
             ? value.GetString()
@@ -284,11 +304,16 @@ public sealed class LlamaClient(HttpClient http)
         var messages = new JsonArray();
         foreach (var turn in request.Messages)
         {
-            messages.Add(new JsonObject
+            var message = new JsonObject
             {
                 ["role"] = turn.Role,
                 ["content"] = turn.Content
-            });
+            };
+            if (turn.ToolCalls is { } calls)
+                message["tool_calls"] = JsonArray.Create(calls);
+            if (turn.ToolCallId is not null)
+                message["tool_call_id"] = turn.ToolCallId;
+            messages.Add(message);
         }
 
         var payload = new JsonObject
@@ -315,6 +340,16 @@ public sealed class LlamaClient(HttpClient http)
 
         if (request.Stop is { Count: > 0 })
             payload["stop"] = new JsonArray([.. request.Stop.Select(s => (JsonNode)s)]);
+
+        if (request.Tools is { } tools)
+        {
+            payload["tools"] = JsonArray.Create(tools);
+            AddIfSet("tool_choice", request.ToolChoice);
+            AddIfSet("parallel_tool_calls", request.ParallelToolCalls);
+        }
+
+        if (request.ResponseFormat is { } format)
+            payload["response_format"] = JsonObject.Create(format);
 
         if (!request.EnableThinking)
             payload["chat_template_kwargs"] = new JsonObject { ["enable_thinking"] = false };

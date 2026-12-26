@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text;
+using System.Text.Json;
 using RudraAI.Api.Services;
 
 namespace RudraAI.Api.Tests.Inference;
@@ -112,6 +113,48 @@ public class LlamaClientTests
             "{" + string.Join(',', full.Where(p => p.Key is "top_p" or "top_k" or "min_p" || p.Key.EndsWith("penalty"))
                 .Select(p => $"\"{p.Key}\":{p.Value!.ToJsonString()}")) + "}");
         Assert.Equal("<<<END>>>", full["stop"]![0]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void Payload_holds_tools_and_the_answer_format_only_when_asked()
+    {
+        var plain = LlamaClient.BuildPayload(Request, stream: false);
+        foreach (var name in new[] { "tools", "tool_choice", "parallel_tool_calls", "response_format" })
+            Assert.False(plain.ContainsKey(name), name);
+        Assert.Equal("""{"role":"user","content":"hi"}""", plain["messages"]![0]!.ToJsonString());
+
+        static JsonElement Element(string json) => JsonDocument.Parse(json).RootElement;
+        var full = LlamaClient.BuildPayload(new CompletionRequest
+        {
+            Model = "m",
+            Messages =
+            [
+                new ChatTurn("assistant", "", Element("""[{"id":"a1","type":"function","function":{"name":"f","arguments":"{}"}}]""")),
+                new ChatTurn("tool", "42", ToolCallId: "a1")
+            ],
+            Tools = Element("""[{"type":"function","function":{"name":"f"}}]"""),
+            ToolChoice = "required",
+            ParallelToolCalls = false,
+            ResponseFormat = Element("""{"type":"json_object"}""")
+        }, stream: true);
+
+        Assert.Equal("""{"role":"assistant","content":"","tool_calls":[{"id":"a1","type":"function","function":{"name":"f","arguments":"{}"}}]}""", full["messages"]![0]!.ToJsonString());
+        Assert.Equal("""{"role":"tool","content":"42","tool_call_id":"a1"}""", full["messages"]![1]!.ToJsonString());
+        Assert.Equal("f", full["tools"]![0]!["function"]!["name"]!.GetValue<string>());
+        Assert.Equal("required", full["tool_choice"]!.GetValue<string>());
+        Assert.False(full["parallel_tool_calls"]!.GetValue<bool>());
+        Assert.Equal("json_object", full["response_format"]!["type"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task A_whole_answer_keeps_its_tool_calls()
+    {
+        var client = Client("""{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"a1","type":"function","function":{"name":"f","arguments":"{}"}}]}}]}""");
+
+        var result = await client.CompleteAsync(Request, default);
+
+        Assert.Equal(("", "tool_calls"), (result.Content, result.FinishReason));
+        Assert.Equal("a1", result.ToolCalls!.Value[0].GetProperty("id").GetString());
     }
 
     [Theory]
